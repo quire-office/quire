@@ -16,6 +16,7 @@
 //! - `Page`：編輯態 **190** 頁／重開態 **191** 頁，逐頁顯示列表 **63** 頁分歧
 //! - `Column`／`Tab`／`LineWrapping`：頁數同但逐頁顯示列表各 **7** 頁分歧
 //!   （編輯態走增量臂、重開態走 `derive()`，run 切分與標記帳單兩套真相）
+//!
 //! 對照組：同檔兩台全新引擎逐頁對照分歧 **0** 頁、零編輯 save→reopen 分歧 **0** 頁
 //! ⇒ 上述分歧非基線抖動，全屬本缺陷。
 //!
@@ -27,9 +28,9 @@
 //!   量測「重建有沒有發生」，不是同形性的副產物。
 //! - `Tab`：`tab_count` 只在 `derive()` 採集 ⇒ 水平推進分歧（燈 2 抓，修前紅）。
 //! - `Column`：`handle_br_tag` 對 `w:type="column"` 目前**零解析效果**，故其分歧
-//!   來源是「增量臂重寫 run 切分」而非欄断點語意；燈 2 修前同樣實紅。把它標 true
+//!   來源是「增量臂重寫 run 切分」而非欄斷點語意；燈 2 修前同樣實紅。把它標 true
 //!   的正當性是「寫了 OOXML 就必須讓派生層看見」的單一真相紀律＋修前實紅的觀測，
-//!   本檔對其**誠實記帳**：Column 不宣稱自己是欄断點語意的修復（引擎尚未實作欄断點）。
+//!   本檔對其**誠實記帳**：Column 不宣稱自己是欄斷點語意的修復（引擎尚未實作欄斷點）。
 //!
 //! 盞別（本檔 5 盞；先紅後綠，紅燈實錄見交付報告）：
 //! - 燈 1（**頁數分歧主鎖**）：插 `BreakKind::Page` ⇒ 編輯態頁數嚴格 +1（方向鎖：
@@ -43,10 +44,12 @@
 //! - 燈 4（**增量臂零牽動反向鎖**）：`InsertText` 仍走非結構增量臂——探針
 //!   `Engine::relayout_calls()` 增量必須恆 0（本卡只動 `InsertBreak` 臂的旗標，
 //!   不得把打字路徑一併拖進全量重建）。修前修後皆綠＝防修復過度的方向基準鎖。
-//! - 燈 5（回塞鑑別 `INSERT_BREAK_STRUCTURAL_BUGGY=1`）：令旗標退回 `false` ⇒
-//!   燈 1／燈 2／燈 3 的斷言必紅（逐字復刻修前世界）；正常態本燈同時驗證三者為真
-//!   （防回塞斷言假綠）。env 口徑比照 `E2B_UNDERLINE_BUGGY`：入口 `remove_var`
-//!   防外洩、set/remove 成對、只在單一測試內驅動、env 鎖 serialize。
+//! - 燈 5（回塞鑑別 `INSERT_BREAK_STRUCTURAL_BUGGY=1`）：**雙態自證**——先把
+//!   外部回塞鎖暫存（`EnvFlag::unset`）判正常態三軸必綠，再置位判三軸必紅（逐字
+//!   復刻修前世界）。故本燈在正常態與外部回塞態**都綠**（紅由燈 1–燈 3 承接），
+//!   env 口徑比照 `r1a_replay_k29_family.rs` 的 `EnvFlag` set／**逐字還原**（比
+//!   「尾端一律 `remove_var`」更嚴：外部 export 的鎖不會被本燈洗掉，否則燈 1–燈 4
+//!   在腳本鑑別態假綠）；env 鎖 serialize 比照 `r1_redo_multistep.rs` 的 `R1_ENV`。
 //!
 //! 禁區自查：本檔只讀引擎公開面（`apply_mutation`／`save_docx`／
 //! `page_display_list_json`／`page_count`／`paragraph_text`／`relayout_calls`），
@@ -64,6 +67,39 @@ static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn env_guard() -> std::sync::MutexGuard<'static, ()> {
     ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// env 置位／**逐字還原**守門（比照 `r1a_replay_k29_family.rs` 的 `EnvFlag`，比
+/// 「尾端一律 `remove_var`」更嚴：外部 export 的回塞鎖不會被本燈擦除，否則燈 5
+/// 一跑就把腳本的外部回塞態洗掉，其餘各盞在回塞態假綠、鑑別力作廢）。
+struct EnvFlag {
+    key: &'static str,
+    prev: Option<std::ffi::OsString>,
+}
+
+impl EnvFlag {
+    fn set(key: &'static str, val: &str) -> Self {
+        let prev = std::env::var_os(key);
+        std::env::set_var(key, val);
+        Self { key, prev }
+    }
+
+    /// 暫時**清空**（原值逐字保管，Drop 放回）——正常態判定前用它把外部回塞鎖
+    /// 暫存起來，而不是直接 `remove_var` 洗掉它。
+    fn unset(key: &'static str) -> Self {
+        let prev = std::env::var_os(key);
+        std::env::remove_var(key);
+        Self { key, prev }
+    }
+}
+
+impl Drop for EnvFlag {
+    fn drop(&mut self) {
+        match self.prev.take() {
+            Some(v) => std::env::set_var(self.key, v),
+            None => std::env::remove_var(self.key),
+        }
+    }
 }
 
 fn settle(engine: &mut Engine) {
@@ -98,7 +134,10 @@ fn long_para_far_from_tables(engine: &Engine) -> usize {
         serde_json::from_str(&engine.tables_summary_json()).expect("tables_summary_json 解析失敗");
     let n = engine.paragraph_count();
     for para in (n / 2..n).step_by(7) {
-        if spans.iter().all(|t| para < t.para_start || para >= t.para_end) {
+        if spans
+            .iter()
+            .all(|t| para < t.para_start || para >= t.para_end)
+        {
             if let Some(text) = engine.paragraph_text(para) {
                 if text.chars().count() >= 300 && !text.contains('\n') {
                     return para;
@@ -155,6 +194,11 @@ fn isomorphism_report(label: &str, para: usize, kind: BreakKind) -> Option<Strin
 }
 
 /// 燈 1 判定體：編輯態頁數必須嚴格 +1（斷點在編輯態就該生效），再走同形判定。
+///
+/// env 紀律（比照 `r1d_break_carry.rs`／`r1d_slot_carry.rs`）：燈 1–燈 4 **不在
+/// 進程內碰** `INSERT_BREAK_STRUCTURAL_BUGGY`——回塞態由 `scripts/
+/// r1f_insert_break_buggy_replay.sh` 在外部 export，本燈據此翻紅，才是「考卷真的
+/// 接得到缺陷路徑」的機械證明。燈內自設自撤會讓外部回塞態假綠，鑑別力作廢。
 fn page_break_lock() -> Option<String> {
     let mut probe = Engine::from_docx_bytes(BUG65649).expect("開檔失敗");
     settle(&mut probe);
@@ -204,8 +248,8 @@ fn derived_soft_break_lock() -> Option<String> {
 
 #[test]
 fn lamp1_page_break_editing_state_matches_reopen() {
+    // 持鎖而不碰 env：外部回塞態（腳本 export）必須能染紅本燈，燈內自設自撤會假綠。
     let _g = env_guard();
-    std::env::remove_var("INSERT_BREAK_STRUCTURAL_BUGGY");
     let mismatch = page_break_lock();
     assert!(
         mismatch.is_none(),
@@ -221,7 +265,6 @@ fn lamp1_page_break_editing_state_matches_reopen() {
 #[test]
 fn lamp2_column_tab_linewrapping_isomorphic() {
     let _g = env_guard();
-    std::env::remove_var("INSERT_BREAK_STRUCTURAL_BUGGY");
     let mut probe = Engine::from_docx_bytes(BUG65649).expect("開檔失敗");
     settle(&mut probe);
     let para = long_para_far_from_tables(&probe);
@@ -247,7 +290,6 @@ fn lamp2_column_tab_linewrapping_isomorphic() {
 #[test]
 fn lamp3_soft_break_reaches_the_derived_layer() {
     let _g = env_guard();
-    std::env::remove_var("INSERT_BREAK_STRUCTURAL_BUGGY");
     let mismatch = derived_soft_break_lock();
     assert!(
         mismatch.is_none(),
@@ -263,7 +305,6 @@ fn lamp3_soft_break_reaches_the_derived_layer() {
 #[test]
 fn lamp4_insert_text_stays_on_the_incremental_arm() {
     let _g = env_guard();
-    std::env::remove_var("INSERT_BREAK_STRUCTURAL_BUGGY");
     let mut probe = Engine::from_docx_bytes(BUG65649).expect("開檔失敗");
     settle(&mut probe);
     let para = long_para_far_from_tables(&probe);
@@ -296,10 +337,11 @@ fn lamp4_insert_text_stays_on_the_incremental_arm() {
 #[test]
 fn lamp5_buggy_replay_restores_the_divergence() {
     let _g = env_guard();
-    // 入口 remove_var 防同進程平行測試外洩（比照 `E2B_UNDERLINE_BUGGY` 紀律）。
-    std::env::remove_var("INSERT_BREAK_STRUCTURAL_BUGGY");
 
-    // 正常態：三軸都必須成立（防回塞斷言假綠）。
+    // 正常態：三軸都必須成立（防回塞斷言假綠）。外部若 export 了回塞鎖（腳本
+    // 鑑別態），本段先把它**暫存**起來再判正常態——直接 `remove_var` 會把腳本的
+    // 外部回塞態洗掉，燈 1–燈 4 在回塞態就假綠（鑑別力作廢）。EnvFlag 逐字還原。
+    let _cleared = EnvFlag::unset("INSERT_BREAK_STRUCTURAL_BUGGY");
     let good_page = page_break_lock();
     let good_soft_derived = derived_soft_break_lock();
     let mut probe = Engine::from_docx_bytes(BUG65649).expect("開檔失敗");
@@ -323,8 +365,10 @@ fn lamp5_buggy_replay_restores_the_divergence() {
         good_kinds
     );
 
-    // 回塞態：旗標退回 `false` ⇒ 逐字復刻修前世界，三軸必紅。
-    std::env::set_var("INSERT_BREAK_STRUCTURAL_BUGGY", "1");
+    // 回塞態：旗標退回 `false` ⇒ 逐字復刻修前世界，三軸必紅。用 EnvFlag（而非裸
+    // set_var/remove_var）：即使中途 panic／`expect` 失敗，Drop 也把 env 放回，
+    // 不給「髒 env 留給平行測試」留口子。
+    let _buggy = EnvFlag::set("INSERT_BREAK_STRUCTURAL_BUGGY", "1");
     let buggy_page = page_break_lock();
     let buggy_derived = derived_soft_break_lock();
     let buggy_kinds: Vec<String> = [
@@ -336,8 +380,8 @@ fn lamp5_buggy_replay_restores_the_divergence() {
     .into_iter()
     .filter_map(|k| isomorphism_report(&format!("{k:?}"), para, k))
     .collect();
-    // set/remove 成對：缺陷形態的讀取已在 remove 之前完成。
-    std::env::remove_var("INSERT_BREAK_STRUCTURAL_BUGGY");
+    // 缺陷形態的讀取全部在放回之前完成（set/restore 成對）。
+    drop(_buggy);
 
     let buggy_page = buggy_page.expect(
         "燈 5（鑑別力）：`INSERT_BREAK_STRUCTURAL_BUGGY=1` 令 InsertBreak 退回 \
