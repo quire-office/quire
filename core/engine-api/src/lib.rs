@@ -181,14 +181,35 @@ struct Derived {
 }
 
 /// R1-b：重建態需要**跨重建保留**的引擎狀態（`derive` 讀不到、也不該重算的）。
-struct RebuildKeep {
+///
+/// R1-d 刀 1：`prev_slots` 以**借用**方式帶入（不 clone）——它只是搬運闸门的
+/// 候選來源，`build_slots` 內逐表以 `same_layout_input` 全軸核對後才決定搬運
+/// 與否（純函數復用，見 `TableLayout::same_layout_input`）。借用自
+/// `self.layout.table_slots()`，於 `derive`（純讀取）期間存活、提交前結束，
+/// 失敗原子性不受影響（`self` 從頭到尾只被讀）。
+struct RebuildKeep<'a> {
     /// 預算制軟分頁預算（整包重開舊路徑會把它靜默 reset 回 `None`）。
     sync_budget: Option<usize>,
+    /// 上一次派生的版面引擎（表格槽搬運＋斷行快取搬運的共同來源）。
+    prev_layout: &'a quire_layout::LayoutEngine,
 }
 
 /// `LayoutEngine::update_params`（清斷行快取＋整篇重排）累計呼叫次數。
 /// 經 `Engine::relayout_calls()` 透出給考卷／bench；`reset` 後可增量比對。
 static R1B_RELAYOUT_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// R1-d 刀 1 量測探針：表格槽「**全量重排版**」次數（`layout_table` 實跑）。
+/// `R1D_SLOT_CARRY_BUGGY=1` 回塞態＝恒等全量（快取永不命中）。
+static R1D_SLOT_BUILT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// R1-d 刀 1 量測探針：表格槽「快取搬運」次數（輸入全軸相符 ⇒ 直接沿用
+/// 前一次 `layout_table` 產物）。正常態下「編輯未觸及的表」計入本欄。
+/// 考卷 `r1d_slot_carry` 燈 2 以本欄 >0 證明快取路徑真的被走到（防恆真假綠）。
+static R1D_SLOT_REUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// R1-d 刀 3 量測探針：`build_note_entries` 「跳過」次數（註腳源未變 ⇒ 整支
+/// 沿用前一次產物）。考卷 `r1d_note_carry` 燈 2 的鑑別力來源。
+static R1D_NOTE_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// R1-d 刀 3 量測探針：`build_note_entries` 實跑次數。
+static R1D_NOTE_BUILT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub struct Engine {
     doc: OoxmlDoc,
@@ -512,7 +533,7 @@ impl Engine {
         parts: &BTreeMap<String, Vec<u8>>,
         proj: &quire_ooxml::DocProjection,
         paper: Option<&PaperSpec>,
-        prev: Option<&RebuildKeep>,
+        prev: Option<&RebuildKeep<'_>>,
         prof: &mut R1bProf,
     ) -> Result<Derived, EngineError> {
         // ---- 樣式級聯層（t_5dfc8ac7）----
@@ -955,6 +976,9 @@ impl Engine {
             Some(&cond_ctx),
             // K17：撐列 pitch 退檔來源＝文件級樣式表（docDefaults 字族／字級）。
             Some(&style_table),
+            // R1-d 刀 1：重建態帶入上一次槽序列 ⇒ 未變表直接搬運（闸门見
+            // `TableLayout::same_layout_input`；開檔態 prev=None 恒等全量）。
+            prev.map(|k| k.prev_layout.table_slots()),
         );
         let bands = table_map::build_images(
             &images,
@@ -1061,15 +1085,34 @@ impl Engine {
             punct_arm: grid_punct_v,
         };
         prof.mark("grid+tablemap");
-        let layout = LayoutEngine::with_breaks_grid(
-            &texts,
-            params.clone(),
-            sections.clone(),
-            slots,
-            bands,
-            breaks,
-            grid,
-        );
+        // R1-d 刀 2：斷行快取跨 derive 存活——重建態且打包/斷行寬軸與 sections
+        // 逐位元組未變時，走 `with_breaks_grid_carry`（指紋播種免重斷；逐段
+        // 細閘見 `LayoutEngine::seed_break_cache`）。開檔態（prev=None）或任一
+        // 軸變動 ⇒ `with_breaks_grid`（cache 全 None＝既有路徑逐位元組不變）。
+        let carry_ok = prev.is_some()
+            && prev.unwrap().prev_layout.break_carry_eligible(&params, &sections);
+        let layout = if carry_ok {
+            LayoutEngine::with_breaks_grid_carry(
+                prev.unwrap().prev_layout,
+                &texts,
+                params.clone(),
+                sections.clone(),
+                slots,
+                bands,
+                breaks,
+                grid,
+            )
+        } else {
+            LayoutEngine::with_breaks_grid(
+                &texts,
+                params.clone(),
+                sections.clone(),
+                slots,
+                bands,
+                breaks,
+                grid,
+            )
+        };
         prof.mark("layout_build");
         // 頁首頁尾層（t_b39f108b）：sectPr 宣告＋rels 查表＋part 解析。
         // 全鏈純讀取派生——parts／bundle 一個位元組都不碰（round-trip 零影響）。
@@ -1388,6 +1431,8 @@ impl Engine {
             // hf 表換算風險未量，比照 K7-cal 水平尺老實不接，屬後續卡）。
             None,
             // K17：hf 表 images 恆空＝撐列不生效，doc_styles 老實傳 None。
+            None,
+            // R1-d 刀 1：頁首尾表不參與跨重建搬運（每次推下量測都重建）。
             None,
         );
         let grid: Vec<(f32, f32)> = part.metrics.clone();
@@ -3196,6 +3241,34 @@ impl Engine {
         R1B_RELAYOUT_COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// R1-d 派生層增量探針快照：`(槽重排, 槽搬運, 斷行實跑, 斷行搬運,
+    /// 註腳實跑, 註腳跳過)`。考卷 `r1d_*_carry` 用「增量比對」證明快取路徑
+    /// 真的被走到（燈的鑑別力來源），bench 用它記帳命中率。
+    pub fn derive_probe_snapshot() -> (u64, u64, u64, u64, u64, u64) {
+        let (break_built, break_reused) = quire_layout::break_probe_snapshot();
+        (
+            R1D_SLOT_BUILT.load(std::sync::atomic::Ordering::Relaxed),
+            R1D_SLOT_REUSED.load(std::sync::atomic::Ordering::Relaxed),
+            break_built,
+            break_reused,
+            R1D_NOTE_BUILT.load(std::sync::atomic::Ordering::Relaxed),
+            R1D_NOTE_SKIPPED.load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    /// R1-d 探針歸零（AtomicU64，跨考卷平行安全）。
+    pub fn reset_derive_probe() {
+        quire_layout::reset_break_probe();
+        for c in [
+            &R1D_SLOT_BUILT,
+            &R1D_SLOT_REUSED,
+            &R1D_NOTE_BUILT,
+            &R1D_NOTE_SKIPPED,
+        ] {
+            c.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// 背景續排一步：`{"settled":bool,"events":[...]}` JSON。shell 在收到
     /// `ReflowPending` 後於 requestIdleCallback/空檔重複呼叫直到 settled。
     pub fn reflow_step_json(&mut self) -> String {
@@ -3260,8 +3333,12 @@ impl Engine {
         }
         let mut prof = R1bProf::new();
         // 跨重建要保留的編輯面狀態（`derive` 讀不到、也不該重算的）。
+        // R1-d 刀 1／刀 2：上一次派生的版面引擎以借用帶入（表格槽搬運＋
+        // 段落斷行快取搬運的共同來源；借用非克隆——候選只是來源，正確性
+        // 由各自閘門逐軸驗證，搬運前一律過閘）。
         let keep = RebuildKeep {
             sync_budget: self.layout.sync_budget(),
+            prev_layout: &self.layout,
         };
         // ---- 只讀區（任何 `?` 早退 ⇒ self 完整保持呼叫前狀態）----
         // ① canonical 投影：從記憶體 parts 重解析（免 ZIP 往來）。
@@ -7371,6 +7448,8 @@ impl Engine {
             // K8-shd：頁首尾表格零擾動路徑（同上 8-3 注）。
             None,
             // K17：hf 表 images 恆空＝撐列不生效，doc_styles 老實傳 None。
+            None,
+            // R1-d 刀 1：頁首尾表不參與跨重建搬運（發射鏡像每次重算）。
             None,
         );
         // 流項＝段落行＋表格依序排列（簡化 packer：頁首本就一小節，不跨頁，

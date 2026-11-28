@@ -1443,6 +1443,11 @@ pub fn build_slots(
     // `None`＝無宣告檔走 12pt／Liberation 尺）。頁首尾表傳 None（images
     // 亦為空表，撐列不生效）。
     doc_styles: Option<&StyleTable>,
+    // R1-d 刀 1：上一次派生的槽序列（**重建態**傳 `Some`，開檔／頁首尾／診斷
+    // 鏡像傳 `None`）。逐位對位（同 `tables` 序）且 `TableLayout::same_layout_input`
+    // 全軸相符者直接搬運既有幾何，免重跑 `layout_table`。長度對不上（增刪表）
+    // ⇒ 整批保守全量。搬運的正當性見 `same_layout_input` 文件（純函數復用）。
+    prev_slots: Option<&[quire_layout::TableSlot]>,
 ) -> Vec<TableSlot> {
     let styles = styles_xml.map(table_style_borders).unwrap_or_default();
     // K23：樣式級 cell 內距查表（與框線同款「沿 basedOn 補缺位」）。
@@ -1503,7 +1508,8 @@ pub fn build_slots(
     let mut r1d_layout_ms = 0.0f64;
     let out: Vec<TableSlot> = tables
         .iter()
-        .map(|bt| {
+        .enumerate()
+        .map(|(ti, bt)| {
             // K17：錨定框撐列地板（本表宿主列；回塞鎖在函數內整支關閉）。
             let r1d_t_in = std::time::Instant::now();
             let mut wrap_tops: HashMap<usize, f32> = HashMap::new();
@@ -1539,11 +1545,32 @@ pub fn build_slots(
             if r1d_prof {
                 r1d_input_ms += r1d_t_in.elapsed().as_secs_f64() * 1000.0;
             }
-            let r1d_t2 = std::time::Instant::now();
-            let layout = quire_layout::table::layout_table(&input, avail_w, line_h, &m, 0);
-            if r1d_prof {
-                r1d_layout_ms += r1d_t2.elapsed().as_secs_f64() * 1000.0;
-            }
+            // R1-d 刀 1：未變表直接搬運既有槽（免 `layout_table`）。闸门是
+            // 「本次建好的 `TableInput` ＋可用寬＋帶尺＋量測器＋深度」與槽內
+            // 建槽快照全軸相符（正當性＝`layout_table` 純函數，見
+            // `TableLayout::same_layout_input`）。對位失敗（增刪表／索引漂移／
+            // 非 layout_table 產物）一律保守全量重建。
+            let carry = match prev_slots {
+                Some(ps) if ps.len() == tables.len() => ps.get(ti).filter(|p| {
+                    p.layout.same_layout_input(&input, avail_w, line_h, &m, 0)
+                }),
+                _ => None,
+            };
+            let layout = match carry {
+                Some(p) => {
+                    crate::R1D_SLOT_REUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    p.layout.clone()
+                }
+                None => {
+                    crate::R1D_SLOT_BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let r1d_t2 = std::time::Instant::now();
+                    let l = quire_layout::table::layout_table(&input, avail_w, line_h, &m, 0);
+                    if r1d_prof {
+                        r1d_layout_ms += r1d_t2.elapsed().as_secs_f64() * 1000.0;
+                    }
+                    l
+                }
+            };
             let raw_end = table_para_end(&bt.table, bt.para_start);
             // 索引空間對齊（t_580c37ac 後）：三個解析器（parse_document_xml／
             // table／sectpr）共用單一計數口徑——非自閉合 `w:p` 的 Start 佔槽
@@ -2538,6 +2565,8 @@ mod tests {
                 // K8-shd：本測只鎖槽錨點口徑——條件底紋傳 None＝零擾動路徑。
                 None,
                 // K17：images 恆空＝撐列不生效，doc_styles 老實傳 None。
+                None,
+                // R1-d 刀 1：診斷鏡像不參與跨重建搬運。
                 None,
             );
             assert!(!slots.is_empty(), "{rel}：標為 txbx-in-cell 檔應有表格槽");

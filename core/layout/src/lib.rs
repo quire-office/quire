@@ -2226,6 +2226,26 @@ pub struct CaretRect {
     pub height_pt: f32,
 }
 
+/// R1-d 刀 2 量測探針：段落斷行快取「搬運命中」段數（跨 derive 沿用前一次
+/// `break_para` 結果）。考卷 `r1d_break_carry` 燈 2 的鑑別力來源。
+pub static R1D_BREAK_REUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// R1-d 刀 2 量測探針：段落斷行「實跑」段數（快取未命中 ⇒ 真走 KP 斷行）。
+pub static R1D_BREAK_BUILT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// R1-d 刀 2 探針快照（layout 層兩欄）：`(斷行實跑, 斷行搬運)`。
+pub fn break_probe_snapshot() -> (u64, u64) {
+    (
+        R1D_BREAK_BUILT.load(std::sync::atomic::Ordering::Relaxed),
+        R1D_BREAK_REUSED.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+/// R1-d 刀 2 探針歸零（AtomicU64，跨考卷平行安全）。
+pub fn reset_break_probe() {
+    R1D_BREAK_BUILT.store(0, std::sync::atomic::Ordering::Relaxed);
+    R1D_BREAK_REUSED.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// 版面引擎（Phase0-6：段落級快取＋增量分頁＋預算制軟分頁）。
 ///
 /// 三段式增量（取代骨架的「任何編輯整篇重排」）：
@@ -2344,6 +2364,53 @@ impl LayoutEngine {
         grid: ParaGrid,
     ) -> Self {
         let cache: Vec<Option<ParagraphLayout>> = vec![None; texts.len()];
+        Self::assemble(
+            texts, params, sections, tables, images, breaks, grid, cache,
+        )
+    }
+
+    /// R1-d 刀 2：跨 derive 的**斷行快取搬運**建構——與
+    /// [`Self::with_breaks_grid`] 逐欄同形，差別只在 `cache` 先以 `prev` 的
+    /// 快取按指紋播種，命中的段不重跑 KP 斷行。
+    ///
+    /// 可證性（同刀 1 口徑）：[`Self::break_para`] 是
+    /// `(texts[i], breaks[i], section_break_w_pt(params, sections, i),
+    /// grid.size_of(i), grid.advance_scale_of(i), grid.punct_arm_of(i))`
+    /// 的純函數（除 `U4I`/`U4F` 系回塞鎖，呼叫端同一進程同態）。指紋逐軸比對
+    /// 全等 ⇒ 斷行結果必然逐位元組相同 ⇒ 搬運零錯斷行風險。任一軸對不上 ⇒
+    /// 保守重斷該段。
+    ///
+    /// **全清守門**（保守口徑比照 `update_pack_params` 先例 8d8d6c4）：斷行寬
+    /// 四軸（page_w／左右邊距／字級／行距）或 `sections` 本體任一變 ⇒ 整批不
+    /// 搬運（逐段可用寬來自兩者，逐段指紋無法涵蓋「寬軸整體換算」的變更）。
+    pub fn with_breaks_grid_carry(
+        prev: &LayoutEngine,
+        texts: &[String],
+        params: LayoutParams,
+        sections: Vec<SectionSpec>,
+        tables: Vec<TableSlot>,
+        images: Vec<ImageBand>,
+        breaks: Vec<Vec<usize>>,
+        grid: ParaGrid,
+    ) -> Self {
+        let cache = prev.seed_break_cache(texts, &params, &sections, &breaks, &grid);
+        Self::assemble(
+            texts, params, sections, tables, images, breaks, grid, cache,
+        )
+    }
+
+    /// 兩條建構路徑的共同裝配體（`cache` 由呼叫端決定＝全 `None` 或指紋播種）。
+    #[allow(clippy::too_many_arguments)]
+    fn assemble(
+        texts: &[String],
+        params: LayoutParams,
+        sections: Vec<SectionSpec>,
+        tables: Vec<TableSlot>,
+        images: Vec<ImageBand>,
+        breaks: Vec<Vec<usize>>,
+        grid: ParaGrid,
+        cache: Vec<Option<ParagraphLayout>>,
+    ) -> Self {
         let mut eng = Self {
             texts: texts.to_vec(),
             params,
@@ -2361,6 +2428,70 @@ impl LayoutEngine {
         };
         eng.rebuild_full();
         eng
+    }
+
+    /// R1-d 刀 2 的**全清守門**（寬軸粗閘，比照 `update_pack_params` 保守口徑）：
+    /// 斷行寬度來源的四個 `LayoutParams` 軸（page_w／左右邊距／字級／行距）加
+    /// `sections` 本體逐位元組未變 ⇒ 允許嘗試跨 derive 搬運斷行快取；任一變
+    /// ⇒ 整批不搬（逐段可用寬由兩者換算，逐段指紋涵蓋不了「寬軸整體換算」）。
+    /// 通過本閘只是**允許逐段指紋比對**，真正搬不搬由 `seed_break_cache` 逐段定。
+    pub fn break_carry_eligible(&self, params: &LayoutParams, sections: &[SectionSpec]) -> bool {
+        break_width_axis_equal(&self.params, params)
+            && self.sections == *sections
+            && std::env::var_os("R1D_BREAK_CARRY_BUGGY").is_none()
+    }
+
+    /// R1-d 刀 2 的指紋播種實作（見 [`Self::with_breaks_grid_carry`] 文件）。
+    /// 回傳與 `texts` 等長的快取：命中＝`Some(搬運)`，未命中＝`None`（待重斷）。
+    fn seed_break_cache(
+        &self,
+        texts: &[String],
+        params: &LayoutParams,
+        sections: &[SectionSpec],
+        breaks: &[Vec<usize>],
+        grid: &ParaGrid,
+    ) -> Vec<Option<ParagraphLayout>> {
+        // 全清守門：寬軸四軸或 sections 本體任一變 ⇒ 整批不搬運。
+        let global_ok = break_width_axis_equal(&self.params, params)
+            && self.sections == *sections
+            && std::env::var_os("R1D_BREAK_CARRY_BUGGY").is_none();
+        let mut out: Vec<Option<ParagraphLayout>> = vec![None; texts.len()];
+        if !global_ok {
+            return out;
+        }
+        let mut reused = 0u64;
+        for (i, t) in texts.iter().enumerate() {
+            let Some(prev_pl) = self.cache.get(i).and_then(|c| c.as_ref()) else {
+                continue;
+            };
+            // 章對不上（快取項不是這段的）⇒ 不搬（索引漂移煞車）。
+            if prev_pl.para_index != i {
+                continue;
+            }
+            let same_text = self.texts.get(i).map(String::as_str) == Some(t.as_str());
+            let same_breaks = self.breaks.get(i).map(Vec::as_slice)
+                == breaks.get(i).map(Vec::as_slice);
+            let same_size = self.grid.size_of(i, self.params.font_size_pt)
+                == grid.size_of(i, params.font_size_pt);
+            let same_adv = self.grid.advance_scale_of(i) == grid.advance_scale_of(i);
+            let same_arm = self.grid.punct_arm_of(i) == grid.punct_arm_of(i);
+            let same_w = section_break_w_pt(&self.params, &self.sections, i)
+                == section_break_w_pt(params, sections, i);
+            if same_text
+                && same_breaks
+                && same_size
+                && same_adv
+                && same_arm
+                && same_w
+            {
+                out[i] = Some(prev_pl.clone());
+                reused += 1;
+            }
+        }
+        if reused > 0 {
+            crate::R1D_BREAK_REUSED.fetch_add(reused, std::sync::atomic::Ordering::Relaxed);
+        }
+        out
     }
 
     /// 整篇重建（斷行快取全填＋全速重排）。增量正確性的對照基準就長這樣。
@@ -2424,6 +2555,9 @@ impl LayoutEngine {
             self.grid.advance_scale_of(i),
             self.grid.punct_arm_of(i),
         );
+        // R1-d 刀 2：走進這裡＝快取未命中 ⇒ 真跑一次 KP 斷行，計入「實跑」
+        // 探針（搬運命中者在 `rebuild_full` 前已被指紋播種填滿，不經過這裡）。
+        R1D_BREAK_BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (lines, para_breaks) = break_para_lines(
             &self.texts[i],
             content_w,

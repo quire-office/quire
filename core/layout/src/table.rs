@@ -717,6 +717,43 @@ impl TableLayout {
     pub fn is_empty(&self) -> bool {
         self.rows.is_empty() || self.total_bands == 0
     }
+
+    /// R1-d 刀 1：本次建槽輸入是否與本槽**建槽快照**全軸相符——相符者
+    /// [`layout_table`] 必然產出逐位元組相同的幾何，呼叫端可直接搬運本槽
+    /// （免重排版）。
+    ///
+    /// 可證性：[`layout_table`] 是 `(input, avail_w, line_h, m, depth)` 的純
+    /// 函數（除 `U4F_TABLE_LINEH_BUGGY` 回塞鎖，呼叫端已閘），而 t_c2bbcb38 起
+    /// `src` 把這五個輸入**原樣**存在槽內（`retext_block` 的復用資料來源）。
+    /// 故「輸入全軸相等 ⇒ 輸出相等」直接由純函數性質成立，不靠約定。
+    ///
+    /// 保守口徑（任一對不上即回 false ⇒ 呼叫端全量重建）：
+    /// - `src` 缺＝非 [`layout_table`] 產物（外部手搓幾何）；
+    /// - `depth` 不同（巢狀深度影響 `MAX_NEST_DEPTH` 判定）；
+    /// - `avail_w`／`line_h`／量測器 `m`（字級＋K7 advance 尺＋標點臂）任一變；
+    /// - `input` 本體不同（含格內文字、框線／內距查表、條件底紋、K17 撐列
+    ///   地板、R32 wrap 推下——全在 `TableInput` 內，`PartialEq` 逐欄覆蓋）。
+    ///
+    /// `TableInput` 是 `#[derive(PartialEq)]` 的資料欄位組合（無浮點容差問題：
+    /// 兩側都由同一組換算從同一份 XML 產生，同輸入 ⇒ 同位元組）。
+    pub fn same_layout_input(&self, input: &TableInput, avail_w: f32, line_h: f32, m: &TextMeasurer, depth: usize) -> bool {
+        if std::env::var_os("R1D_SLOT_CARRY_BUGGY").is_some() {
+            // 回塞鎖（完成閘門 3 鑑別）：恒等全量重建——考卷燈 2 必紅，證明
+            // 它抓得到搬運路徑（比照 `R1B_PACK_CACHE_BUGGY` 先例）。
+            return false;
+        }
+        match self.src.as_deref() {
+            Some(s) => {
+                s.input == *input
+                    && s.avail_w == avail_w
+                    && s.m == *m
+                    && s.depth == depth
+                    && self.line_h == line_h
+            }
+            None => false,
+        }
+    }
+
     pub fn row_count(&self) -> usize {
         self.rows.len()
     }
