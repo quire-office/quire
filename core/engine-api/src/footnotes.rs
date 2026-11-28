@@ -556,6 +556,21 @@ pub fn layout_notes_with_tables(
     slot_of_para: &[usize],
     header_of_slot: &[usize],
 ) -> NoteLayout {
+    // R1-d 刀 3 細相探針（未設 `R1B_PROFILE` 時零行為變動）。
+    let r1b_prof = std::env::var_os("R1B_PROFILE").is_some();
+    let mut r1b_t = std::time::Instant::now();
+    macro_rules! r1b_nsub {
+        ($label:expr) => {{
+            if r1b_prof {
+                eprintln!(
+                    "      [R1B·pass] {:<22} {:8.1} ms",
+                    $label,
+                    r1b_t.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+            r1b_t = std::time::Instant::now();
+        }};
+    }
     let mut per_page: Vec<Vec<usize>> = vec![Vec::new(); pages.len()];
     let mut marks: Vec<Vec<AnchorMark>> = vec![Vec::new(); pages.len()];
     for (ai, a) in anchors.iter().enumerate() {
@@ -595,8 +610,10 @@ pub fn layout_notes_with_tables(
             marks[page_idx].push(m);
         }
     }
+    r1b_nsub!("anchor locate");
     // F2c：裝箱＋跨頁拆分（單頁可納的註腳走 `layout_entry` 原路徑，數值零變化）。
     let banded = distribute_with_splits(&per_page, entries, info);
+    r1b_nsub!("distribute_with_splits");
     let mut page_foots = Vec::with_capacity(pages.len());
     for (pi, page) in pages.iter().enumerate() {
         let g = info.get(pi).copied().unwrap_or(PageInfo {
@@ -677,6 +694,24 @@ fn distribute_with_splits(
     };
     let mut room: Vec<u32> = (0..n).map(room_of).collect();
     let mut pending: VecDeque<(usize, NoteItem)> = VecDeque::new();
+    // R1-d 刀 3 細相探針（未設 `R1B_PROFILE` 時零行為變動）。
+    let r1b_prof = std::env::var_os("R1B_PROFILE").is_some();
+    let mut r1b_t = std::time::Instant::now();
+    let mut r1b_layout_ms = 0f64;
+    let mut r1b_layouted: usize = 0;
+    macro_rules! r1b_dsub {
+        ($label:expr) => {{
+            if r1b_prof {
+                eprintln!(
+                    "        [R1B·split] {:<20} {:8.1} ms",
+                    $label,
+                    r1b_t.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+            r1b_t = std::time::Instant::now();
+        }};
+    }
+    r1b_dsub!("room_of");
     for p in 0..n {
         let g = infos.get(p).copied().unwrap_or(PageInfo {
             content_left_pt: 0.0,
@@ -689,7 +724,11 @@ fn distribute_with_splits(
         queue.append(&mut pending);
         for &ni in &per_page[p] {
             if ni < entries.len() {
-                queue.push_back((ni, layout_entry(&entries[ni], g.band_pt, g.content_w_pt)));
+                let lt = std::time::Instant::now();
+                let it = layout_entry(&entries[ni], g.band_pt, g.content_w_pt);
+                r1b_layout_ms += lt.elapsed().as_secs_f64() * 1000.0;
+                r1b_layouted += 1;
+                queue.push_back((ni, it));
             }
         }
         while let Some((ni, mut item)) = queue.pop_front() {
@@ -724,6 +763,11 @@ fn distribute_with_splits(
                 item.continuation = true;
                 queue.push_front((ni, item));
             }
+        }
+        if r1b_prof && p == n - 1 {
+            eprintln!(
+                "        [R1B·split] layout_entry x{r1b_layouted} {r1b_layout_ms:8.1} ms"
+            );
         }
     }
     // 誠實溢出：全頁耗盡仍有剩餘 ⇒ 掛末頁。

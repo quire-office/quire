@@ -1573,16 +1573,35 @@ impl Engine {
     /// 兩邊同尺）：兩條鏈各自獨立——`note_ref` 是單欄位，同一個 run 不會
     /// 同時掛註腳與尾註 ⇒ 兩條支路無競態。
     fn build_note_entries(&mut self) {
+        // R1-d 刀 3 細相探針（未設 `R1B_PROFILE` 時零行為變動）。
+        let r1b_prof = std::env::var_os("R1B_PROFILE").is_some();
+        let mut r1b_t = std::time::Instant::now();
+        macro_rules! r1b_nsub {
+            ($label:expr) => {{
+                if r1b_prof {
+                    eprintln!(
+                        "    [R1B·note] {:<22} {:8.1} ms",
+                        $label,
+                        r1b_t.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
+                r1b_t = std::time::Instant::now();
+            }};
+        }
         let paras_eff: Vec<quire_ooxml::Paragraph> = self.eff_paragraphs().to_vec();
+        r1b_nsub!("paras_eff clone");
         let def_size = self.params.font_size_pt;
 
         // ---- 頁底註腳支路 ----
         let mut foot_by_id =
             self.cascade_note_entries(&self.doc.notes.footnotes, self.params.content_w_pt());
+        r1b_nsub!("cascade footnotes");
         let foot_anchors = footnotes::collect_anchors(&paras_eff);
+        r1b_nsub!("collect foot anchors");
         // H2：編號字面表（`numFmt`／`numRestart` 消費結果）。十進位且無重啟
         // ⇒ 空表 ⇒ 呼叫端走十進位兜底原路徑（渲染與 JSON 逐位元組不變）。
         let foot_labels = self.footnote_number_labels(&foot_anchors);
+        r1b_nsub!("foot_number_labels");
         let (foot_anchors, foot_entries, foot_of_anchor, foot_marks) = note_chain(
             &foot_anchors,
             &mut foot_by_id,
@@ -1590,15 +1609,18 @@ impl Engine {
             def_size,
             &foot_labels,
         );
+        r1b_nsub!("note_chain foot");
 
         // ---- 尾註支路 ----
         let end_w = self.end_content_w_pt();
         let mut end_by_id = self.cascade_note_entries(&self.doc.notes.endnotes, end_w);
+        r1b_nsub!("cascade endnotes");
         let end_anchors = footnotes::collect_endnote_anchors(&paras_eff);
         // F3b：尾註編號消費（鏡像 H2 頁底支路）——settings.endnote ＋逐節
         // sectPr endnotePr 逐欄合併 ⇒ 沿錨點引用序計數 ⇒ 註 id → 字面。
         // 十進位無重啟 ⇒ 空表 ⇒ 零變化（`assign` 不寫十進位 label）。
         let end_labels = self.assign_endnote_labels(&end_anchors);
+        r1b_nsub!("end_anchors+labels");
         let (end_anchors, end_entries, end_of_anchor, end_marks) = note_chain(
             &end_anchors,
             &mut end_by_id,
@@ -1785,6 +1807,21 @@ impl Engine {
     /// 註腳區固定貼版心底，正文可用區被預留往上擠——這正是整帶量化保證的
     /// 幾何（末帶底恰與分隔線相切，見 `footnotes` 模組注）。
     fn footnote_pass(&self, body_size: f32, rounds: usize) -> footnotes::NoteLayout {
+        // R1-d 刀 3 細相探針（未設 `R1B_PROFILE` 時零行為變動）。
+        let r1b_prof = std::env::var_os("R1B_PROFILE").is_some();
+        let mut r1b_t = std::time::Instant::now();
+        macro_rules! r1b_psub {
+            ($label:expr) => {{
+                if r1b_prof {
+                    eprintln!(
+                        "      [R1B·fpass] {:<21} {:8.1} ms",
+                        $label,
+                        r1b_t.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
+                r1b_t = std::time::Instant::now();
+            }};
+        }
         let pages = self.layout.pages();
         // 全容量（無預留）基準 params：版心底以此折算，預留變動不動「底」。
         let mut full = self.params.clone();
@@ -1793,6 +1830,7 @@ impl Engine {
         // （F3 重構）PageInfo 構造抽成 page_infos()，尾註支路同用；
         // F2c 的 capacity_bands 錨定已併入該函式。
         let info = self.page_infos(&full);
+        r1b_psub!("page_infos");
         // R7：表格段→掛載頁 對位表（格內錨點在流行程找不到行的改道鏈；
         // 槽序＝`table_slots()` 序＝`FlowItem::Table{slot}`／`TablePlacement::slot`
         // 同一命名空間，錨點段索引＝eff_paragraphs 段序＝layout texts 段序）。
@@ -1810,6 +1848,7 @@ impl Engine {
                 t.para_start
             })
             .collect();
+        r1b_psub!("slot_of_para");
         let lay = footnotes::layout_notes_with_tables(
             pages,
             &info,
