@@ -2365,9 +2365,20 @@ impl LayoutEngine {
 
     /// 整篇重建（斷行快取全填＋全速重排）。增量正確性的對照基準就長這樣。
     fn rebuild_full(&mut self) {
+        // R1-d 量測插樁（僅 `R1B_PROFILE` 有值時輸出，正常態零行為變動）：拆
+        // 「斷行（break_para）」與「打包（paginate_flow）」兩段，供斷行快取
+        // 搬運刀選點（實錄見 docs/r1b-perf-baseline.md R1-d 章）。
+        let prof = std::env::var_os("R1B_PROFILE").is_some();
+        let t_all = std::time::Instant::now();
+        let n_dirty = self.cache.iter().filter(|c| c.is_none()).count();
+        let mut break_ms = 0.0f64;
         for i in 0..self.cache.len() {
             if self.cache[i].is_none() {
+                let t = std::time::Instant::now();
                 let pl = self.break_para(i);
+                if prof {
+                    break_ms += t.elapsed().as_secs_f64() * 1000.0;
+                }
                 self.cache[i] = Some(pl);
             }
         }
@@ -2389,6 +2400,14 @@ impl LayoutEngine {
         self.pages = pages;
         self.starts = starts;
         self.pending = None;
+        if prof {
+            let total = t_all.elapsed().as_secs_f64() * 1000.0;
+            let pack_ms = total - break_ms;
+            eprintln!(
+                "  [R1B·sub] rebuild_full       {total:8.1} ms（break {break_ms:.1} ＋ pack {pack_ms:.1}，髒段 {n_dirty}/{}）",
+                self.cache.len()
+            );
+        }
     }
 
     /// 單段 KP 斷行（蓋 para_index 章）。只給髒段落呼叫——快取命中零成本。

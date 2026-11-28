@@ -1494,10 +1494,18 @@ pub fn build_slots(
     let line_h = params.line_h_pt();
     let mut prev_end = 0usize; // 逐槽正規化游標：槽區間必不重疊且 ≤ n_paras
     let n_paras = texts.len();
-    tables
+    // R1-d 量測插樁（僅 `R1B_PROFILE` 有值時計時＋eprintln，正常態零行為變動）：
+    // 拆 `build_slots` 的「全檔查表建索引」／「逐表建輸入」／「逐表排版」三段，
+    // 供增量刀選點（實錄見 docs/r1b-perf-baseline.md R1-d 章）。
+    let r1d_prof = std::env::var_os("R1B_PROFILE").is_some();
+    let r1d_t0 = std::time::Instant::now();
+    let mut r1d_input_ms = 0.0f64;
+    let mut r1d_layout_ms = 0.0f64;
+    let out: Vec<TableSlot> = tables
         .iter()
         .map(|bt| {
             // K17：錨定框撐列地板（本表宿主列；回塞鎖在函數內整支關閉）。
+            let r1d_t_in = std::time::Instant::now();
             let mut wrap_tops: HashMap<usize, f32> = HashMap::new();
             let floors = k17_grow_floors(
                 &bt.table,
@@ -1528,7 +1536,14 @@ pub fn build_slots(
                 &wrap_tops,
             );
             let avail_w = avail_w_for(sections, params, bt.para_start);
+            if r1d_prof {
+                r1d_input_ms += r1d_t_in.elapsed().as_secs_f64() * 1000.0;
+            }
+            let r1d_t2 = std::time::Instant::now();
             let layout = quire_layout::table::layout_table(&input, avail_w, line_h, &m, 0);
+            if r1d_prof {
+                r1d_layout_ms += r1d_t2.elapsed().as_secs_f64() * 1000.0;
+            }
             let raw_end = table_para_end(&bt.table, bt.para_start);
             // 索引空間對齊（t_580c37ac 後）：三個解析器（parse_document_xml／
             // table／sectpr）共用單一計數口徑——非自閉合 `w:p` 的 Start 佔槽
@@ -1547,7 +1562,22 @@ pub fn build_slots(
                 layout,
             }
         })
-        .collect()
+        .collect();
+    if r1d_prof {
+        let total = r1d_t0.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "  [R1B·sub] slots-premap       {:8.1} ms（{} 表，全檔查表建索引）",
+            total - r1d_input_ms - r1d_layout_ms,
+            tables.len()
+        );
+        eprintln!(
+            "  [R1B·sub] slots-input        {r1d_input_ms:8.1} ms（逐表建 TableInput）"
+        );
+        eprintln!(
+            "  [R1B·sub] slots-layout       {r1d_layout_ms:8.1} ms（layout_table 排版）"
+        );
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
