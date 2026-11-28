@@ -1885,6 +1885,16 @@ pub(crate) fn r1a_unthreaded_buggy() -> bool {
     std::env::var_os("R1A_UNTHREADED_BUGGY").is_some()
 }
 
+/// t_8f027c1b 回塞鎖（比照 `R1_REDO_BUGGY`／`E2B_UNDERLINE_BUGGY` 口徑）：
+/// `INSERT_BREAK_STRUCTURAL_BUGGY=1` 把 `InsertBreak` 臂的 `structural` 退回
+/// 修前的 `false`——插斷點只改 parts 明文、不觸 `rebuild_derived()`，逐字復刻
+/// 「編輯態 190 頁 vs 存檔重開態 191 頁」缺陷形態。考卷
+/// `tests/r1f_insert_break_structural.rs` 燈 5 據此鑑別回紅；env 鎖零改檔，
+/// 禁 checkout/reset 鐵律天然滿足。按呼叫當下讀 env。
+fn insert_break_structural_buggy() -> bool {
+    std::env::var_os("INSERT_BREAK_STRUCTURAL_BUGGY").is_some()
+}
+
 /// 開標籤（非閉、非自閉合）的完整元素名（`w:fldSimple` 之類）；否則 `None`。
 fn open_tag_full_name(tag: &str) -> Option<&str> {
     if !tag.starts_with('<') || tag.starts_with("</") || tag.ends_with("/>") {
@@ -3280,6 +3290,23 @@ impl Engine {
                     cp: pos.cp + 1,
                 };
 
+                // t_8f027c1b：`InsertBreak` **必須**標 structural=true。斷點的語意
+                // 全在派生層、只在 `derive()` 重解析 parts 時落地：`w:br w:type="page"`
+                // → `Paragraph::page_breaks`、軟 `<w:br/>` → run 文字流換行碼點 `\n`、
+                // `<w:tab/>` → `Run::tab_count`。修前標 `false` ⇒ 結尾不觸
+                // `rebuild_derived()`，編輯態只改 parts 明文而版面／文字模型停在舊態
+                // ⇒ 同一份文件兩個真相（bug65649 實錄：插 br-page 後編輯態 190 頁、
+                // 存檔重開態 191 頁；Column／Tab／軟換行亦各 7 頁顯示列表分歧）。
+                // 四種 `BreakKind` **全標 true**：Page 是頁數分歧（必修）；Tab 的
+                // `tab_count`、軟換行的 `\n` 同樣只在 `derive()` 採集（考卷燈 2／燈 3
+                // 修前實紅坐實）；`Column` 因 `handle_br_tag` 尚未實作欄斷點語意，
+                // 標 true 的正當性是「寫了 OOXML 就必須讓派生層看見」的單一真相紀律
+                // ＋修前同形鎖實紅，不誇稱其為欄斷點語意修復（誠實記帳見交付報告）。
+                // 代價：插斷點改走 `rebuild_derived()` 全量路徑（p95 改前 ~105ms →
+                // 改後數字見 `docs/r1b-perf-baseline.md` 本卡章）；本卡只做「該不該
+                // 觸發」的判定，**不順手改快取**——增量加速是 R1-d／R1-e 的軸。
+                let structural = !insert_break_structural_buggy();
+
                 (
                     part_name.to_string(),
                     applied,
@@ -3287,7 +3314,7 @@ impl Engine {
                     Some(pos.para),
                     Some(caret_after),
                     new_xml,
-                    false,
+                    structural,
                 )
             }
 
