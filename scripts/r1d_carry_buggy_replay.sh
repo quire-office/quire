@@ -2,11 +2,11 @@
 # R1-d（刀 1／刀 2）BUGGY 回塞鑑別腳本——先紅後綠的機械證明隨貨。
 #
 # 口徑（比照 scripts/r1b_note_seed_buggy_replay.sh）：生產碼內建兩把回塞鎖，
-# 各自把對應刀的闸门刷回「舊行為」——
-#   R1D_SLOT_CARRY_BUGGY=1   ＝ 表格槽闸门恒等 false（每張表每輪重跑
+# 各自把對應刀的閘門刷回「舊行為」——
+#   R1D_SLOT_CARRY_BUGGY=1   ＝ 表格槽閘門恆等 false（每張表每輪重跑
 #                              `layout_table`；實作點 core/layout/src/table.rs
 #                              `TableLayout::same_layout_input`）。
-#   R1D_BREAK_CARRY_BUGGY=1  ＝ 斷行快取播種閘門恒等不放行（每輪 `cache` 全
+#   R1D_BREAK_CARRY_BUGGY=1  ＝ 斷行快取播種閘門恆等不放行（每輪 `cache` 全
 #                              `None`、15,934 段全重斷；實作點
 #                              core/layout/src/lib.rs `break_carry_eligible`
 #                              ＋ `seed_break_cache`）。

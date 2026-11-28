@@ -182,7 +182,7 @@ struct Derived {
 
 /// R1-b：重建態需要**跨重建保留**的引擎狀態（`derive` 讀不到、也不該重算的）。
 ///
-/// R1-d 刀 1：`prev_slots` 以**借用**方式帶入（不 clone）——它只是搬運闸门的
+/// R1-d 刀 1：`prev_slots` 以**借用**方式帶入（不 clone）——它只是搬運閘門的
 /// 候選來源，`build_slots` 內逐表以 `same_layout_input` 全軸核對後才決定搬運
 /// 與否（純函數復用，見 `TableLayout::same_layout_input`）。借用自
 /// `self.layout.table_slots()`，於 `derive`（純讀取）期間存活、提交前結束，
@@ -199,7 +199,7 @@ struct RebuildKeep<'a> {
 static R1B_RELAYOUT_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// R1-d 刀 1 量測探針：表格槽「**全量重排版**」次數（`layout_table` 實跑）。
-/// `R1D_SLOT_CARRY_BUGGY=1` 回塞態＝恒等全量（快取永不命中）。
+/// `R1D_SLOT_CARRY_BUGGY=1` 回塞態＝恆等全量（快取永不命中）。
 static R1D_SLOT_BUILT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// R1-d 刀 1 量測探針：表格槽「快取搬運」次數（輸入全軸相符 ⇒ 直接沿用
 /// 前一次 `layout_table` 產物）。正常態下「編輯未觸及的表」計入本欄。
@@ -976,8 +976,8 @@ impl Engine {
             Some(&cond_ctx),
             // K17：撐列 pitch 退檔來源＝文件級樣式表（docDefaults 字族／字級）。
             Some(&style_table),
-            // R1-d 刀 1：重建態帶入上一次槽序列 ⇒ 未變表直接搬運（闸门見
-            // `TableLayout::same_layout_input`；開檔態 prev=None 恒等全量）。
+            // R1-d 刀 1：重建態帶入上一次槽序列 ⇒ 未變表直接搬運（閘門見
+            // `TableLayout::same_layout_input`；開檔態 prev=None 恆等全量）。
             prev.map(|k| k.prev_layout.table_slots()),
         );
         let bands = table_map::build_images(

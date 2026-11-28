@@ -202,7 +202,7 @@ block 記帳，由 PM 裁決另立卡。
 | (e) 零編輯存檔 bug｜synth | 19.6｜0.67 | 13.6｜0.57 | **11.8｜0.57** | <1.5s | ✅ |
 
 - 累計降幅（基線→run 5）：(a)(b)(d) **2.2-2.3×（bug）／3.3×（synth）**；
-  (c) **6.2×／11×**。門檻未達項目的剩余成本定性為派生層全量重算（見上表）。
+  (c) **6.2×／11×**。門檻未達項目的剩餘成本定性為派生層全量重算（見上表）。
 - 完整性（零回退鐵律）：`cargo test --workspace` **1164 passed／0 failed**
   （基線 1154 一條不掉＋run 323 新 5 盞＋本 run 新 5 盞）；
   `roundtrip corpus --check` **399/399 byte-identical**；bench 內建零編輯＋
@@ -271,7 +271,7 @@ baselines 54 ＞ layout_build 9.5 ＋ pack 5.8`。
 ~250ms，全落地後 bug65649 (a) 預估仍 ~270-330ms——**卡面四刀不足以把 bug65649 壓到
  50ms**；要達標必須增量 `project_parts`（197ms，ooxml 正典投影全量重解析）與
 `baselines`（54ms，15MB 明文快照重建），兩者不在卡面四刀清單內（`baselines` 屬 
-rebuild 帳單、投影屬 `core/ooxml` 深水区）。合成 503 頁則有實機Chance 達標
+rebuild 帳單、投影屬 `core/ooxml` 深水區）。合成 503 頁則有實機率達標
 （(a) 139 － 刀3 ~90 － 投影增量 ~50 ≈ 50ms 級）。
 
 ## 附報單（非本刀病灶，禁區另卡交 PM）
@@ -281,5 +281,5 @@ rebuild 帳單、投影屬 `core/ooxml` 深水区）。合成 503 頁則有實�
 （雙 BUGGY 鎖回塞態同紅＝先於本刀存在）。`mutation.rs` 屬本卡禁區，未動。
 **掛帳方式**：已依庫內慣例（`r34_placeholder_fill.rs` 燈 5）在 `r1d_break_carry`
 燈 4 落 `#[ignore = "欠債：…"]`——正常跑 `cargo test --workspace` 仍 `0 failed`（零回退
-閘門乾净），`-- --ignored` 的 failed 數＝欠債清單（本檔 1 盞）。修復卡落地後由該卡
+閘門乾淨），`-- --ignored` 的 failed 數＝欠債清單（本檔 1 盞）。修復卡落地後由該卡
 解 ignore 轉綠才算收案。

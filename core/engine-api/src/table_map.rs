@@ -1545,7 +1545,7 @@ pub fn build_slots(
             if r1d_prof {
                 r1d_input_ms += r1d_t_in.elapsed().as_secs_f64() * 1000.0;
             }
-            // R1-d 刀 1：未變表直接搬運既有槽（免 `layout_table`）。闸门是
+            // R1-d 刀 1：未變表直接搬運既有槽（免 `layout_table`）。閘門是
             // 「本次建好的 `TableInput` ＋可用寬＋帶尺＋量測器＋深度」與槽內
             // 建槽快照全軸相符（正當性＝`layout_table` 純函數，見
             // `TableLayout::same_layout_input`）。對位失敗（增刪表／索引漂移／

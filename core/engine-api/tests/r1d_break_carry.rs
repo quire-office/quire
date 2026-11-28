@@ -6,7 +6,7 @@
 //! 的純函數復用**：`LayoutEngine::break_para(i)` 是
 //! `(texts[i], breaks[i], section_break_w_pt(params, sections, i),
 //! grid.size_of(i), grid.advance_scale_of(i), grid.punct_arm_of(i))` 的純函數
-//! ——本刀把「上一次快取項的這六軸與本次全部相符」當成搬運闸门，相符 ⇒ 重跑
+//! ——本刀把「上一次快取項的這六軸與本次全部相符」當成搬運閘門，相符 ⇒ 重跑
 //! 必然產出逐位元組相同的 `ParagraphLayout` ⇒ 直接搬運。任一軸對不上（段文字、
 //! br-page 斷點、逐段可用寬、段字級、run 級水平尺、標點覆寫臂）⇒ 保守重斷該段；
 //! 寬軸四軸（page_w／左右邊距／字級／行距）或 `sections` 本體任一變 ⇒ 整批不搬
@@ -19,10 +19,10 @@
 //!   編輯點的編輯態引擎 A 與「A.save_docx() 再 `from_docx_bytes` 整包重開」的
 //!   引擎 C 逐頁顯示列表 JSON byte-identical＋頁數相同＋存檔位元組
 //!   byte-identical。三個編輯點閘門的三個方向：
-//!     ① `SetParagraphStyle` 置中（對齊不進斷行轴 ⇒ 全段應搬運）——全搬態正確性；
+//!     ① `SetParagraphStyle` 置中（對齊不進斷行軸 ⇒ 全段應搬運）——全搬態正確性；
 //!     ② `FormatTextRange` 段首字級 22pt（size 軸變 ⇒ 該段必重斷、其餘搬運）
 //!        ——細閘的「髒段不搬」；
-//!     ③ `SplitParagraph` 一段拆兩段（段數＋1 ⇒ 斷點之後索引全体漂移，逐段
+//!     ③ `SplitParagraph` 一段拆兩段（段數＋1 ⇒ 斷點之後索引全體漂移，逐段
 //!        指紋必大量落空）——最保守態也必須逐頁同形。
 //!   **修前兩側同路徑＝基準鎖（平凡綠）**；搬運刀落地後本盞才是真鑑別——任何
 //!   錯搬（髒段沿用舊斷行）都讓該頁行序立刻爆紅。
@@ -32,7 +32,7 @@
 //!   （實錄：修前 `rebuild_full` 髒段 15934/15934，見 docs/r1b-perf-baseline.md
 //!   R1-d 章）。這盞鎖的是「考卷測的就是這條路徑」，沒有它燈 1 綠可能只是因為
 //!   快取根本沒被走到（恆真假綠）。門檻取 1000（遠低於實測搬運數、遠高於雜訊）
-//!   ＝穩過不误報。
+//!   ＝穩過不誤報。
 //! - 燈 3（**髒段必重斷鎖**，方向鎖）：段首字級變更（size 軸變）之後，探針增量
 //!   `斷行實跑 ≥ 1`——被改那段的指紋必然對不上 ⇒ 不得搬運。修前也綠（每輪全實
 //!   跑）＝方向基準鎖；修後仍綠才是「搬運沒有搬過頭」的證據（與燈 2 合成雙向
@@ -40,7 +40,7 @@
 //!
 //! 鑑別回塞（完成閘門 3）：`R1D_BREAK_CARRY_BUGGY=1`（由
 //! `scripts/r1d_carry_buggy_replay.sh` 外部執行，本檔內**不設 env**，比照
-//! `R1B_NOTE_SEED_BUGGY`／`R1D_SLOT_CARRY_BUGGY` 紀律）把播種閘門刷成恒等不放行
+//! `R1B_NOTE_SEED_BUGGY`／`R1D_SLOT_CARRY_BUGGY` 紀律）把播種閘門刷成恆等不放行
 //! ⇒ 燈 2 必紅（搬運增量回 0），燈 1／燈 3 兩態都綠（正確性鎖與速度鎖正交）。
 //!
 //! 附記（本刀誠實記帳／**非本刀病灶**）：寫燈 1c 原形（`InsertBreak` br-page）
@@ -69,7 +69,7 @@ fn table_summaries(engine: &Engine) -> Vec<TableSummary> {
     serde_json::from_str(&engine.tables_summary_json()).expect("tables_summary_json 解析失敗")
 }
 
-/// 远离全部表格槽區間的段（本刀燈 1／燈 2／燈 3 的編輯點，不牽動表槽）。
+/// 遠離全部表格槽區間的段（本刀燈 1／燈 2／燈 3 的編輯點，不牽動表槽）。
 fn para_far_from_tables(engine: &Engine) -> usize {
     let spans = table_summaries(engine);
     let n = engine.paragraph_count();
@@ -78,7 +78,7 @@ fn para_far_from_tables(engine: &Engine) -> usize {
             return para;
         }
     }
-    panic!("找不到远离表格的段（workload 異常）");
+    panic!("找不到遠離表格的段（workload 異常）");
 }
 
 /// **byte 級同形主鎖**的執行體：套用編輯後與「存檔整包重開」的獨立引擎逐頁對照。
@@ -146,7 +146,7 @@ fn run_size_edit(engine: &mut Engine, para: usize) {
         .unwrap_or_else(|e| panic!("FormatTextRange 字級（段 {para}）失敗：{e}"));
 }
 
-/// 燈 1a：對齊變更（不進斷行轴）⇒ 全段應搬運，仍與整包重開逐頁同形。
+/// 燈 1a：對齊變更（不進斷行軸）⇒ 全段應搬運，仍與整包重開逐頁同形。
 #[test]
 fn lamp1a_isomorphism_on_full_carry_edit() {
     let probe = Engine::from_docx_bytes(BUG65649).expect("開檔失敗");
@@ -171,7 +171,7 @@ fn lamp1b_isomorphism_on_run_size_edit() {
     });
 }
 
-/// 燈 1c：一段拆兩段 ⇒ 斷點之後段索引全体漂移，逐段指紋大量落空的最保守態
+/// 燈 1c：一段拆兩段 ⇒ 斷點之後段索引全體漂移，逐段指紋大量落空的最保守態
 /// 也必須逐頁同形（若有人拿「索引相同」當唯一搬運依據，這裡立刻爆紅）。
 #[test]
 fn lamp1c_isomorphism_on_paragraph_split_drift() {
@@ -217,7 +217,7 @@ fn lamp2_untouched_paragraphs_take_the_break_carry() {
 /// 不進版面 ⇒ **編輯態不換頁**，而存檔重開態（重新 derive 才讀到 br-page）換頁。
 /// 實錄（bug65649，段索引取 `para_far_from_tables`）：`left: 190, right: 191`。
 /// **先於本刀存在**：`R1D_SLOT_CARRY_BUGGY=1` ＋ `R1D_BREAK_CARRY_BUGGY=1` 雙鎖（＝
-/// 刀 1／刀 2 恒等關門）下同樣紅，與本刀零關聯；`mutation.rs` 屬本卡禁區（「如需要 →
+/// 刀 1／刀 2 恆等關門）下同樣紅，與本刀零關聯；`mutation.rs` 屬本卡禁區（「如需要 →
 /// block 交 PM」），一個位元組都沒動。
 /// 解鎖條件：`mutation.rs` 的 `InsertBreak` 改帶 `structural=true`（或由 K29d 系獨立
 /// 實作檔接手）後，解掉本 `#[ignore]` 轉綠才算收案。修復卡由 PM 路由（見
