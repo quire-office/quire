@@ -150,7 +150,15 @@ release＋debug info，與 R1-b 基線同機同口徑）。「改前態」以本
 
 ## 6. 完成閘門實錄
 
-（fmt／clippy／test／layering／roundtrip／wasm32 輸出貼於下方）
+| 閘 | 結果 |
+|---|---|
+| `cargo fmt --all --check` | ✓ 淨（曾紅一處：本卡新考卷檔頭 doc list item 縮排，已 `cargo fmt --all` 收斂後複驗 FMT_CLEAN） |
+| `cargo clippy --workspace --all-targets -- -D warnings` | ✓ `Finished dev profile`（曾紅 2 條 `doc list item without indentation` 於新考卷檔頭，補空行修淨） |
+| `bash scripts/check-layering.sh` | ✓ 分層檢查通過（core↛shells；shells→engine 唯一入口；CRDT 僅在協作分塊；xlsx 不進首包） |
+| `cargo run -q -p quire-cli -- roundtrip fixtures --check` | ✓ 22 檔 byte-identical 22，失敗 0 |
+| `cargo run -q -p quire-cli -- roundtrip corpus --check` | ✓ **399 檔（另有 1 檔隔離不計紅），byte-identical 399，失敗 0**（卡面 399/399 口徑） |
+| `cargo check -p quire-ooxml -p quire-layout -p quire-render-trait -p quire-crdt -p quire-engine --target wasm32-unknown-unknown` | ✓ `Finished dev profile in 9.84s` |
+| `cargo test --workspace` | ✓ `RC=0`，139 個測試二進位體，**1179 passed / 0 failed**（基線 1174 一條不掉，淨新增 5 盞＝本卡 r1f 考卷） |
 
 ## 7. 未做面與後續（誠實記帳，不吞）
 
