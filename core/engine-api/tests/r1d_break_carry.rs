@@ -209,6 +209,40 @@ fn lamp2_untouched_paragraphs_take_the_break_carry() {
     );
 }
 
+/// 燈 4（**欠債燈**，`#[ignore]` 掛帳——比照 `r34_placeholder_fill.rs` 燈 5 慣例）：
+/// 插 br-page（`InsertBreak { kind: Page }`）之後，編輯態必須與存檔重開態頁數相同。
+///
+/// 欠債：`mutation.rs` 的 `Mutation::InsertBreak` 臂帶 `structural=false` ⇒ 插 br-page
+/// 只寫 `word/document.xml` 明文、不觸 `rebuild_derived` ⇒ `breaks`（br-page 碼點表）
+/// 不進版面 ⇒ **編輯態不換頁**，而存檔重開態（重新 derive 才讀到 br-page）換頁。
+/// 實錄（bug65649，段索引取 `para_far_from_tables`）：`left: 190, right: 191`。
+/// **先於本刀存在**：`R1D_SLOT_CARRY_BUGGY=1` ＋ `R1D_BREAK_CARRY_BUGGY=1` 雙鎖（＝
+/// 刀 1／刀 2 恒等關門）下同樣紅，與本刀零關聯；`mutation.rs` 屬本卡禁區（「如需要 →
+/// block 交 PM」），一個位元組都沒動。
+/// 解鎖條件：`mutation.rs` 的 `InsertBreak` 改帶 `structural=true`（或由 K29d 系獨立
+/// 實作檔接手）後，解掉本 `#[ignore]` 轉綠才算收案。修復卡由 PM 路由（見
+/// `docs/r1b-perf-baseline.md` R1-d 章「附報單」＋卡面 comment 426 ②）。
+#[test]
+#[ignore = "欠債：InsertBreak 帶 structural=false ⇒ br-page 不進 breaks 表、編輯態不換頁（core/engine-api/src/mutation.rs:3135 臂尾 structural 旗標）；見 docs/r1b-perf-baseline.md R1-d 章附報單"]
+fn lamp4_page_break_insert_matches_full_reopen_page_count() {
+    let mut a = Engine::from_docx_bytes(BUG65649).expect("A 開檔失敗");
+    let para = para_far_from_tables(&a);
+    a.apply_mutation(Mutation::InsertBreak {
+        target: SubDocTarget::Body,
+        pos: DocPos { para, cp: 0 },
+        kind: quire_engine::BreakKind::Page,
+    })
+    .unwrap_or_else(|e| panic!("InsertBreak（段 {para}）失敗：{e}"));
+    let saved = a.save_docx().expect("A 存檔失敗");
+    let c = Engine::from_docx_bytes(&saved).expect("C（整包重開）失敗");
+    assert_eq!(
+        a.page_count(),
+        c.page_count(),
+        "插 br-page 之後，編輯態（未重 derive）與存檔重開態頁數必須相同——\
+         不同＝breaks 表未隨 br-page 更新（`structural=false` 病灶）"
+    );
+}
+
 /// 燈 3（**髒段必重斷鎖**）：段首字級變更之後，斷行實跑增量必 ≥1。
 ///
 /// 與燈 2 合成雙向鎖：搬夠多（≥1000）＋髒段一個都不許搬（實跑 ≥1）。修前也綠

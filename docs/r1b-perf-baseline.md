@@ -240,9 +240,10 @@ punct_arm)` 六軸指紋播種快取（`break_para(i)` 對此六軸是純函數�
 ## 考卷與鑑別（先紅後綠實錄）
 
 - `r1d_slot_carry` 3 盞：修前燈 2 紅（`reused=0 built=0`），修後全綠。
-- `r1d_break_carry` 5 盞：修前燈 2 紅（`reused=0 built=2`），修後全綠；兩卷皆含 byte 級
-  同形主鎖（編輯態 vs save/reopen 逐頁顯示列表＋頁數＋存檔位元組）與「髒段／髒表不許
-  搬」方向鎖。回塞鎖 `R1D_SLOT_CARRY_BUGGY`／`R1D_BREAK_CARRY_BUGGY` ＋
+- `r1d_break_carry` 5 盞（＋1 盞 `#[ignore]` 欠債燈，見附報單）：修前燈 2 紅
+  （`reused=0 built=2`），修後全綠；兩卷皆含 byte 級同形主鎖（編輯態 vs save/reopen
+  逐頁顯示列表＋頁數＋存檔位元組）與「髒段／髒表不許搬」方向鎖。回塞鎖
+  `R1D_SLOT_CARRY_BUGGY`／`R1D_BREAK_CARRY_BUGGY` ＋
   `scripts/r1d_carry_buggy_replay.sh`。
 - 無損零回退：`cargo test --workspace` 139 項 test result 全 ok／0 failed（刀 2 落地態）。
 
@@ -278,3 +279,7 @@ rebuild 帳單、投影屬 `core/ooxml` 深水区）。合成 503 頁則有實�
 `mutation.rs` 的 `InsertBreak` 帶 `structural=false`：插 br-page 只改 parts 明文、不觸
 `rebuild_derived` ⇒ `breaks` 表不進版面 ⇒ 編輯態 190 頁 vs 存檔重開態 191 頁
 （雙 BUGGY 鎖回塞態同紅＝先於本刀存在）。`mutation.rs` 屬本卡禁區，未動。
+**掛帳方式**：已依庫內慣例（`r34_placeholder_fill.rs` 燈 5）在 `r1d_break_carry`
+燈 4 落 `#[ignore = "欠債：…"]`——正常跑 `cargo test --workspace` 仍 `0 failed`（零回退
+閘門乾净），`-- --ignored` 的 failed 數＝欠債清單（本檔 1 盞）。修復卡落地後由該卡
+解 ignore 轉綠才算收案。
