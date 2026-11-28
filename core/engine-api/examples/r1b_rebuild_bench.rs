@@ -18,13 +18,13 @@
 //!   (d) FormatTextRange   —— structural=true ⇒ rebuild_derived()
 //!   (e) 零編輯 save_docx() —— OoxmlDoc::save() 全檔 entry 比對成本
 //!
-//! workload：corpus/poi/test-data_document_bug65649.docx（PM 親測 44s 級的真实公文檔，
+//! workload：corpus/poi/test-data_document_bug65649.docx（PM 親測 44s 級的真實公文檔，
 //! 橫向/直向混排多節）＋合成 500 頁含表格＋註腳檔（語料內無現成 500 頁含註腳檔，
 //! 本卷用純 std 合成器在記憶體生成，實際頁數由開檔後 page_count() 老實回報）。
 use std::time::Instant;
 
 use quire_engine::{
-    DocPos, DocRange, Engine, Mutation, ParaPropsPatch, RunDirectPatch, SubDocTarget,
+    BreakKind, DocPos, DocRange, Engine, Mutation, ParaPropsPatch, RunDirectPatch, SubDocTarget,
 };
 
 // ---------------------------------------------------------------------------
@@ -405,6 +405,27 @@ fn run_workload(label: &str, bytes: Vec<u8>, rounds: usize) -> (f64, f64) {
         t_format.push(t.elapsed().as_secs_f64() * 1000.0);
     }
 
+    // ---- (f) InsertBreak(Page)（t_8f027c1b：structural=true ⇒ rebuild_derived）----
+    // 計時內只計 `apply_mutation`；計時外立刻 undo 把文件還回穩態——比照 (a) 靠
+    // 交替維持規模的紀律：br 若逐輪累積，p95 量到的會是「破頁數膨脹」的帳單而
+    // 非「插一支 br」的帳單，與 (a)(d) 不可比。undo 本身不計時（(b) 已單獨量）。
+    let mut t_break = Vec::with_capacity(rounds);
+    for k in 0..rounds {
+        let para = [para_head, para_mid, para_tail][k % 3];
+        let t = Instant::now();
+        engine
+            .apply_mutation(Mutation::InsertBreak {
+                target: SubDocTarget::Body,
+                pos: DocPos { para, cp: 5 },
+                kind: BreakKind::Page,
+            })
+            .unwrap_or_else(|e| panic!("{label} InsertBreak(Page) 失敗：{e}"));
+        t_break.push(t.elapsed().as_secs_f64() * 1000.0);
+        engine
+            .undo()
+            .unwrap_or_else(|e| panic!("{label} 收尾 undo（br-page）失敗：{e}"));
+    }
+
     // ---- 收斂性自證：全部編輯 undo 乾淨後零編輯存檔必須回到 byte-identical ----
     while engine.can_undo() {
         engine.undo().expect("收尾 undo");
@@ -420,6 +441,7 @@ fn run_workload(label: &str, bytes: Vec<u8>, rounds: usize) -> (f64, f64) {
     let (cm, c50, c95) = stats(&t_insert);
     let (dm, d50, d95) = stats(&t_format);
     let (em, e50, e95) = stats(&t_save);
+    let (fm, f50, f95) = stats(&t_break);
     println!(
         "  (a) SetParagraphStyle ：mean {am:.2} p50 {a50:.2} p95 {a95:.2} ms（觸發 rebuild_derived）"
     );
@@ -427,6 +449,9 @@ fn run_workload(label: &str, bytes: Vec<u8>, rounds: usize) -> (f64, f64) {
     println!("  (c) InsertText        ：mean {cm:.2} p50 {c50:.2} p95 {c95:.2} ms（增量打字路徑）");
     println!("  (d) FormatTextRange   ：mean {dm:.2} p50 {d50:.2} p95 {d95:.2} ms（觸發 rebuild_derived）");
     println!("  (e) 零編輯 save_docx() ：mean {em:.2} p50 {e50:.2} p95 {e95:.2} ms");
+    println!(
+        "  (f) InsertBreak(Page) ：mean {fm:.2} p50 {f50:.2} p95 {f95:.2} ms（t_8f027c1b 起 structural=true ⇒ rebuild_derived；每輪計時後 undo 還穩態）"
+    );
     (pages as f64, a95)
 }
 
