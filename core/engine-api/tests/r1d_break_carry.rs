@@ -19,11 +19,11 @@
 //!   編輯點的編輯態引擎 A 與「A.save_docx() 再 `from_docx_bytes` 整包重開」的
 //!   引擎 C 逐頁顯示列表 JSON byte-identical＋頁數相同＋存檔位元組
 //!   byte-identical。三個編輯點閘門的三個方向：
-//!     ① `SetParagraphStyle` 置中（對齊不進斷行軸 ⇒ 全段應搬運）——全搬態正確性；
-//!     ② `FormatTextRange` 段首字級 22pt（size 軸變 ⇒ 該段必重斷、其餘搬運）
-//!        ——細閘的「髒段不搬」；
-//!     ③ `SplitParagraph` 一段拆兩段（段數＋1 ⇒ 斷點之後索引全體漂移，逐段
-//!        指紋必大量落空）——最保守態也必須逐頁同形。
+//!   ① `SetParagraphStyle` 置中（對齊不進斷行軸 ⇒ 全段應搬運）——全搬態正確性；
+//!   ② `FormatTextRange` 段首字級 22pt（size 軸變 ⇒ 該段必重斷、其餘搬運）——
+//!   細閘的「髒段不搬」；
+//!   ③ `SplitParagraph` 一段拆兩段（段數＋1 ⇒ 斷點之後索引全體漂移，逐段
+//!   指紋必大量落空）——最保守態也必須逐頁同形。
 //!   **修前兩側同路徑＝基準鎖（平凡綠）**；搬運刀落地後本盞才是真鑑別——任何
 //!   錯搬（髒段沿用舊斷行）都讓該頁行序立刻爆紅。
 //! - 燈 2（**搬運路徑必達鎖**，先紅主鎖）：段首字級變更之後，探針增量
@@ -74,7 +74,10 @@ fn para_far_from_tables(engine: &Engine) -> usize {
     let spans = table_summaries(engine);
     let n = engine.paragraph_count();
     for para in (n / 2..n).step_by(7) {
-        if spans.iter().all(|t| para < t.para_start || para >= t.para_end) {
+        if spans
+            .iter()
+            .all(|t| para < t.para_start || para >= t.para_end)
+        {
             return para;
         }
     }
@@ -209,21 +212,19 @@ fn lamp2_untouched_paragraphs_take_the_break_carry() {
     );
 }
 
-/// 燈 4（**欠債燈**，`#[ignore]` 掛帳——比照 `r34_placeholder_fill.rs` 燈 5 慣例）：
-/// 插 br-page（`InsertBreak { kind: Page }`）之後，編輯態必須與存檔重開態頁數相同。
+/// 燈 4（**原欠債燈，已解鎖轉永久護欄**）：插 br-page（`InsertBreak { kind: Page }`）
+/// 之後，編輯態必須與存檔重開態頁數相同。
 ///
-/// 欠債：`mutation.rs` 的 `Mutation::InsertBreak` 臂帶 `structural=false` ⇒ 插 br-page
-/// 只寫 `word/document.xml` 明文、不觸 `rebuild_derived` ⇒ `breaks`（br-page 碼點表）
-/// 不進版面 ⇒ **編輯態不換頁**，而存檔重開態（重新 derive 才讀到 br-page）換頁。
-/// 實錄（bug65649，段索引取 `para_far_from_tables`）：`left: 190, right: 191`。
-/// **先於本刀存在**：`R1D_SLOT_CARRY_BUGGY=1` ＋ `R1D_BREAK_CARRY_BUGGY=1` 雙鎖（＝
-/// 刀 1／刀 2 恆等關門）下同樣紅，與本刀零關聯；`mutation.rs` 屬本卡禁區（「如需要 →
-/// block 交 PM」），一個位元組都沒動。
-/// 解鎖條件：`mutation.rs` 的 `InsertBreak` 改帶 `structural=true`（或由 K29d 系獨立
-/// 實作檔接手）後，解掉本 `#[ignore]` 轉綠才算收案。修復卡由 PM 路由（見
-/// `docs/r1b-perf-baseline.md` R1-d 章「附報單」＋卡面 comment 426 ②）。
+/// 原欠債（已清）：`mutation.rs` 的 `Mutation::InsertBreak` 臂曾帶 `structural=false`
+/// ⇒ 插 br-page 只寫 `word/document.xml` 明文、不觸 `rebuild_derived` ⇒ `breaks`
+/// （br-page 碼點表）不進版面 ⇒ **編輯態不換頁**，而存檔重開態換頁。
+/// 實錄（bug65649，段索引取 `para_far_from_tables`）：修前 `left: 190, right: 191`。
+/// **先於本刀存在**：雙 BUGGY 鎖回塞態同紅，與刀 1／刀 2 零關聯；`mutation.rs` 屬
+/// 本卡禁區，本刀期間一個位元組都沒動。
+/// 解鎖實錄：返修卡 t_8f027c1b（832fd21 四型別全標 `structural=true`）入本地 main，
+/// 本分支 merge main 後 `cargo test -- --ignored` 實錄本盞 ok（燈由紅轉綠＝修復坐實），
+/// 依卡面紀律解 `#[ignore]` 轉永久護欄——插斷點若再退化成不觸 rebuild，本盞立刻爆紅。
 #[test]
-#[ignore = "欠債：InsertBreak 帶 structural=false ⇒ br-page 不進 breaks 表、編輯態不換頁（core/engine-api/src/mutation.rs:3135 臂尾 structural 旗標）；見 docs/r1b-perf-baseline.md R1-d 章附報單"]
 fn lamp4_page_break_insert_matches_full_reopen_page_count() {
     let mut a = Engine::from_docx_bytes(BUG65649).expect("A 開檔失敗");
     let para = para_far_from_tables(&a);

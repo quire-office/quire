@@ -736,7 +736,14 @@ impl TableLayout {
     ///
     /// `TableInput` 是 `#[derive(PartialEq)]` 的資料欄位組合（無浮點容差問題：
     /// 兩側都由同一組換算從同一份 XML 產生，同輸入 ⇒ 同位元組）。
-    pub fn same_layout_input(&self, input: &TableInput, avail_w: f32, line_h: f32, m: &TextMeasurer, depth: usize) -> bool {
+    pub fn same_layout_input(
+        &self,
+        input: &TableInput,
+        avail_w: f32,
+        line_h: f32,
+        m: &TextMeasurer,
+        depth: usize,
+    ) -> bool {
         if std::env::var_os("R1D_SLOT_CARRY_BUGGY").is_some() {
             // 回塞鎖（完成閘門 3 鑑別）：恆等全量重建——考卷燈 2 必紅，證明
             // 它抓得到搬運路徑（比照 `R1B_PACK_CACHE_BUGGY` 先例）。

@@ -40,5 +40,9 @@ fn main() {
         }
     }
     println!("parts 明文總量: {:.1} MiB", tot as f64 / 1048576.0);
-    println!("段落={} 頁={}", engine.paragraph_count(), engine.page_count());
+    println!(
+        "段落={} 頁={}",
+        engine.paragraph_count(),
+        engine.page_count()
+    );
 }

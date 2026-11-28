@@ -52,7 +52,10 @@ fn para_far_from_tables(engine: &Engine) -> usize {
     let spans = table_summaries(engine);
     let n = engine.paragraph_count();
     for para in (n / 2..n).step_by(7) {
-        if spans.iter().all(|t| para < t.para_start || para >= t.para_end) {
+        if spans
+            .iter()
+            .all(|t| para < t.para_start || para >= t.para_end)
+        {
             return para;
         }
     }
@@ -126,7 +129,10 @@ fn assert_isomorphic_to_full_reopen(label: &str, edit: impl Fn(&mut Engine)) {
         let dc = c
             .page_display_list_json(p)
             .unwrap_or_else(|| panic!("{label}：C 第 {p} 頁缺失"));
-        assert_eq!(da, dc, "{label}：第 {p} 頁顯示列表必須 byte-identical（增量≡重開）");
+        assert_eq!(
+            da, dc,
+            "{label}：第 {p} 頁顯示列表必須 byte-identical（增量≡重開）"
+        );
     }
     assert_eq!(
         saved,

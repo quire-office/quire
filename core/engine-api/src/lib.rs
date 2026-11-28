@@ -1141,7 +1141,10 @@ impl Engine {
         // 細閘見 `LayoutEngine::seed_break_cache`）。開檔態（prev=None）或任一
         // 軸變動 ⇒ `with_breaks_grid`（cache 全 None＝既有路徑逐位元組不變）。
         let carry_ok = prev.is_some()
-            && prev.unwrap().prev_layout.break_carry_eligible(&params, &sections);
+            && prev
+                .unwrap()
+                .prev_layout
+                .break_carry_eligible(&params, &sections);
         let layout = if carry_ok {
             LayoutEngine::with_breaks_grid_carry(
                 prev.unwrap().prev_layout,
@@ -1624,20 +1627,23 @@ impl Engine {
     /// 尾註支路同款（尾註段也是 `Paragraph`，一次 `cascade_paragraphs` 即可
     /// 兩邊同尺）：兩條鏈各自獨立——`note_ref` 是單欄位，同一個 run 不會
     /// 同時掛註腳與尾註 ⇒ 兩條支路無競態。
+    // 刀 3 細相探針末個 r1b_nsub! 展開的計時點之後無人再讀（比照 `R1bProf::mark` 放行口徑）。
+    #[allow(unused_assignments)]
     fn build_note_entries(&mut self) {
         // R1-d 刀 3 細相探針（未設 `R1B_PROFILE` 時零行為變動）。
+        // HOTFIX-R1B 鐵律：計時一律經 `r1b_now()`／`r1b_ms_since()`（wasm32 零 Instant）。
         let r1b_prof = std::env::var_os("R1B_PROFILE").is_some();
-        let mut r1b_t = std::time::Instant::now();
+        let mut r1b_t = r1b_now();
         macro_rules! r1b_nsub {
             ($label:expr) => {{
                 if r1b_prof {
                     eprintln!(
                         "    [R1B·note] {:<22} {:8.1} ms",
                         $label,
-                        r1b_t.elapsed().as_secs_f64() * 1000.0
+                        r1b_ms_since(r1b_t)
                     );
                 }
-                r1b_t = std::time::Instant::now();
+                r1b_t = r1b_now();
             }};
         }
         let paras_eff: Vec<quire_ooxml::Paragraph> = self.eff_paragraphs().to_vec();
@@ -1858,20 +1864,22 @@ impl Engine {
     /// 版心底用**未扣預留**的全容量（`section_capacity` 吃清空預留的 params）：
     /// 註腳區固定貼版心底，正文可用區被預留往上擠——這正是整帶量化保證的
     /// 幾何（末帶底恰與分隔線相切，見 `footnotes` 模組注）。
+    #[allow(unused_assignments)] // 刀 3 細相探針末個 r1b_psub! 展開的計時點之後無人再讀
     fn footnote_pass(&self, body_size: f32, rounds: usize) -> footnotes::NoteLayout {
         // R1-d 刀 3 細相探針（未設 `R1B_PROFILE` 時零行為變動）。
+        // HOTFIX-R1B 鐵律：計時一律經 `r1b_now()`／`r1b_ms_since()`（wasm32 零 Instant）。
         let r1b_prof = std::env::var_os("R1B_PROFILE").is_some();
-        let mut r1b_t = std::time::Instant::now();
+        let mut r1b_t = r1b_now();
         macro_rules! r1b_psub {
             ($label:expr) => {{
                 if r1b_prof {
                     eprintln!(
                         "      [R1B·fpass] {:<21} {:8.1} ms",
                         $label,
-                        r1b_t.elapsed().as_secs_f64() * 1000.0
+                        r1b_ms_since(r1b_t)
                     );
                 }
-                r1b_t = std::time::Instant::now();
+                r1b_t = r1b_now();
             }};
         }
         let pages = self.layout.pages();

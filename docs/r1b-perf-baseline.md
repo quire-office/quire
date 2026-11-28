@@ -217,7 +217,7 @@ block 記帳，由 PM 裁決另立卡。
 # R1-d 章：派生層增量收尾（刀 1＋刀 2 落地，commit da91e0e＋83b51c3，rounds=8，同機同條件）
 
 分支 `oc/r1d-derived-incremental`（基線 46e8d0c）。分相插樁（da91e0e，`R1B_PROFILE` 專屬、
-正常態零行為變動）先坐實編輯 rebuild 的两大頭：**21 表重排版 190.8ms**（slots-layout）＋
+正常態零行為變動）先坐實編輯 rebuild 的兩大頭：**21 表重排版 190.8ms**（slots-layout）＋
 **15,934 段全重斷 199ms**（rebuild_full 髒段 15934/15934）；打包（pack）僅 4.4ms——
 增量刀選點由量測決定，不靠猜。
 
@@ -281,5 +281,9 @@ rebuild 帳單、投影屬 `core/ooxml` 深水區）。合成 503 頁則有實�
 （雙 BUGGY 鎖回塞態同紅＝先於本刀存在）。`mutation.rs` 屬本卡禁區，未動。
 **掛帳方式**：已依庫內慣例（`r34_placeholder_fill.rs` 燈 5）在 `r1d_break_carry`
 燈 4 落 `#[ignore = "欠債：…"]`——正常跑 `cargo test --workspace` 仍 `0 failed`（零回退
-閘門乾淨），`-- --ignored` 的 failed 數＝欠債清單（本檔 1 盞）。修復卡落地後由該卡
-解 ignore 轉綠才算收案。
+閘門乾淨），`-- --ignored` 的 failed 數＝欠債清單（本檔 1 盞）。
+**解帳實錄（本 run merge main 後）**：返修卡 t_8f027c1b（832fd21 四型別全標
+`structural=true`）入本地 main ⇒ `cargo test -p quire-engine --test r1d_break_carry
+-- --ignored` 實錄 `1 passed; 0 failed`（燈 4 由紅轉綠＝修復坐實）；`#[ignore]` 已解、
+燈 4 轉**永久護欄**進 `cargo test --workspace` 正常口徑（本檔 5 盞全跑）。
+

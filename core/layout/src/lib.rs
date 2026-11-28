@@ -2364,9 +2364,7 @@ impl LayoutEngine {
         grid: ParaGrid,
     ) -> Self {
         let cache: Vec<Option<ParagraphLayout>> = vec![None; texts.len()];
-        Self::assemble(
-            texts, params, sections, tables, images, breaks, grid, cache,
-        )
+        Self::assemble(texts, params, sections, tables, images, breaks, grid, cache)
     }
 
     /// R1-d 刀 2：跨 derive 的**斷行快取搬運**建構——與
@@ -2383,6 +2381,13 @@ impl LayoutEngine {
     /// **全清守門**（保守口徑比照 `update_pack_params` 先例 8d8d6c4）：斷行寬
     /// 四軸（page_w／左右邊距／字級／行距）或 `sections` 本體任一變 ⇒ 整批不
     /// 搬運（逐段可用寬來自兩者，逐段指紋無法涵蓋「寬軸整體換算」的變更）。
+    // `too_many_arguments`（8 參）正當化：本器與 `with_breaks_grid`（7 參）刻意
+    // 保持**逐欄同形**——同形是「搬運臂與全量臂只差快取種子」這條可證性的載體，
+    // 也是 byte 級同形考卷（`r1d_break_carry` 燈 1）能逐欄對照的前提。改結構體
+    // 承載需連動 `assemble` 與全庫 `with_breaks_grid` 呼叫端（本檔熱帶，刀 2
+    // 83b51c3 即此帶），得來無利的 API 擾動；依本庫慣例（本檔既有 3 處同款 allow）
+    // 就地正當化。守門語意零變更。
+    #[allow(clippy::too_many_arguments)]
     pub fn with_breaks_grid_carry(
         prev: &LayoutEngine,
         texts: &[String],
@@ -2394,9 +2399,7 @@ impl LayoutEngine {
         grid: ParaGrid,
     ) -> Self {
         let cache = prev.seed_break_cache(texts, &params, &sections, &breaks, &grid);
-        Self::assemble(
-            texts, params, sections, tables, images, breaks, grid, cache,
-        )
+        Self::assemble(texts, params, sections, tables, images, breaks, grid, cache)
     }
 
     /// 兩條建構路徑的共同裝配體（`cache` 由呼叫端決定＝全 `None` 或指紋播種）。
@@ -2469,21 +2472,15 @@ impl LayoutEngine {
                 continue;
             }
             let same_text = self.texts.get(i).map(String::as_str) == Some(t.as_str());
-            let same_breaks = self.breaks.get(i).map(Vec::as_slice)
-                == breaks.get(i).map(Vec::as_slice);
+            let same_breaks =
+                self.breaks.get(i).map(Vec::as_slice) == breaks.get(i).map(Vec::as_slice);
             let same_size = self.grid.size_of(i, self.params.font_size_pt)
                 == grid.size_of(i, params.font_size_pt);
             let same_adv = self.grid.advance_scale_of(i) == grid.advance_scale_of(i);
             let same_arm = self.grid.punct_arm_of(i) == grid.punct_arm_of(i);
             let same_w = section_break_w_pt(&self.params, &self.sections, i)
                 == section_break_w_pt(params, sections, i);
-            if same_text
-                && same_breaks
-                && same_size
-                && same_adv
-                && same_arm
-                && same_w
-            {
+            if same_text && same_breaks && same_size && same_adv && same_arm && same_w {
                 out[i] = Some(prev_pl.clone());
                 reused += 1;
             }

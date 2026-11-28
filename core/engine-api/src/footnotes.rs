@@ -543,7 +543,10 @@ pub fn layout_notes(
 ///
 /// 記號（`AnchorMark`）口徑不動：格內記號的欄內座標投影屬後續卡，這裡
 /// 不虛構座標（老實不發記號，與舊態一致）。
-#[allow(clippy::too_many_arguments)] // 同 layout_notes：版面事實/錨點/條目/映射/樣式/表格對位皆必要輸入
+#[allow(clippy::too_many_arguments)]
+// 同 layout_notes：版面事實/錨點/條目/映射/樣式/表格對位皆必要輸入
+// 刀 3 細相探針末個 r1b_nsub! 展開的計時點之後無人再讀（比照 `R1bProf::mark` 放行口徑）。
+#[allow(unused_assignments)]
 pub fn layout_notes_with_tables(
     pages: &[quire_layout::Page],
     info: &[PageInfo],
@@ -557,18 +560,20 @@ pub fn layout_notes_with_tables(
     header_of_slot: &[usize],
 ) -> NoteLayout {
     // R1-d 刀 3 細相探針（未設 `R1B_PROFILE` 時零行為變動）。
+    // HOTFIX-R1B 鐵律：庫碼計時一律經 `r1b_now()`／`r1b_ms_since()`——wasm32
+    // 恆 `None` 零呼叫 Instant（panic 根除），native 口徑逐運算元相同。
     let r1b_prof = std::env::var_os("R1B_PROFILE").is_some();
-    let mut r1b_t = std::time::Instant::now();
+    let mut r1b_t = crate::r1b_now();
     macro_rules! r1b_nsub {
         ($label:expr) => {{
             if r1b_prof {
                 eprintln!(
                     "      [R1B·pass] {:<22} {:8.1} ms",
                     $label,
-                    r1b_t.elapsed().as_secs_f64() * 1000.0
+                    crate::r1b_ms_since(r1b_t)
                 );
             }
-            r1b_t = std::time::Instant::now();
+            r1b_t = crate::r1b_now();
         }};
     }
     let mut per_page: Vec<Vec<usize>> = vec![Vec::new(); pages.len()];
@@ -669,6 +674,8 @@ pub fn page_budget_bands(capacity: u32, min_body: u32, sep_bands: u32) -> u32 {
 /// 拆分子 ⇒ 不自我震盪。注意：拆分段的帶數用「逐行 ceil」刻度
 /// （`bands_per_line`×行數 ≥ `layout_entry` 的整體 ceil），與未拆分段可差
 /// 1 帶——只在溢出路徑出現，方向保守（多留不擠）。
+// 刀 3 細相探針末個 r1b_dsub! 展開的計時點之後無人再讀（比照 `R1bProf::mark` 放行口徑）。
+#[allow(unused_assignments)]
 fn distribute_with_splits(
     per_page: &[Vec<usize>],
     entries: &[NoteEntry],
@@ -695,8 +702,9 @@ fn distribute_with_splits(
     let mut room: Vec<u32> = (0..n).map(room_of).collect();
     let mut pending: VecDeque<(usize, NoteItem)> = VecDeque::new();
     // R1-d 刀 3 細相探針（未設 `R1B_PROFILE` 時零行為變動）。
+    // HOTFIX-R1B 鐵律：計時一律經 `r1b_now()`／`r1b_ms_since()`（wasm32 零 Instant）。
     let r1b_prof = std::env::var_os("R1B_PROFILE").is_some();
-    let mut r1b_t = std::time::Instant::now();
+    let mut r1b_t = crate::r1b_now();
     let mut r1b_layout_ms = 0f64;
     let mut r1b_layouted: usize = 0;
     macro_rules! r1b_dsub {
@@ -705,10 +713,10 @@ fn distribute_with_splits(
                 eprintln!(
                     "        [R1B·split] {:<20} {:8.1} ms",
                     $label,
-                    r1b_t.elapsed().as_secs_f64() * 1000.0
+                    crate::r1b_ms_since(r1b_t)
                 );
             }
-            r1b_t = std::time::Instant::now();
+            r1b_t = crate::r1b_now();
         }};
     }
     r1b_dsub!("room_of");
@@ -765,9 +773,7 @@ fn distribute_with_splits(
             }
         }
         if r1b_prof && p == n - 1 {
-            eprintln!(
-                "        [R1B·split] layout_entry x{r1b_layouted} {r1b_layout_ms:8.1} ms"
-            );
+            eprintln!("        [R1B·split] layout_entry x{r1b_layouted} {r1b_layout_ms:8.1} ms");
         }
     }
     // 誠實溢出：全頁耗盡仍有剩餘 ⇒ 掛末頁。

@@ -1551,9 +1551,9 @@ pub fn build_slots(
             // `TableLayout::same_layout_input`）。對位失敗（增刪表／索引漂移／
             // 非 layout_table 產物）一律保守全量重建。
             let carry = match prev_slots {
-                Some(ps) if ps.len() == tables.len() => ps.get(ti).filter(|p| {
-                    p.layout.same_layout_input(&input, avail_w, line_h, &m, 0)
-                }),
+                Some(ps) if ps.len() == tables.len() => ps
+                    .get(ti)
+                    .filter(|p| p.layout.same_layout_input(&input, avail_w, line_h, &m, 0)),
                 _ => None,
             };
             let layout = match carry {
@@ -1597,12 +1597,8 @@ pub fn build_slots(
             total - r1d_input_ms - r1d_layout_ms,
             tables.len()
         );
-        eprintln!(
-            "  [R1B·sub] slots-input        {r1d_input_ms:8.1} ms（逐表建 TableInput）"
-        );
-        eprintln!(
-            "  [R1B·sub] slots-layout       {r1d_layout_ms:8.1} ms（layout_table 排版）"
-        );
+        eprintln!("  [R1B·sub] slots-input        {r1d_input_ms:8.1} ms（逐表建 TableInput）");
+        eprintln!("  [R1B·sub] slots-layout       {r1d_layout_ms:8.1} ms（layout_table 排版）");
     }
     out
 }
