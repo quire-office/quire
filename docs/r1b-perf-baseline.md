@@ -212,3 +212,69 @@ block 記帳，由 PM 裁決另立卡。
   right:Some(3)` 實錄在案）；`R1B_NOTE_SEED_BUGGY`／`R1B_PACK_CACHE_BUGGY`
   兩鎖不變。
 - wasm：首包 gzip **1723.8KB** ≤ 3MB；fmt／clippy `-D warnings`／分層全綠。
+---
+
+# R1-d 章：派生層增量收尾（刀 1＋刀 2 落地，commit da91e0e＋83b51c3，rounds=8，同機同條件）
+
+分支 `oc/r1d-derived-incremental`（基線 46e8d0c）。分相插樁（da91e0e，`R1B_PROFILE` 專屬、
+正常態零行為變動）先坐實編輯 rebuild 的两大頭：**21 表重排版 190.8ms**（slots-layout）＋
+**15,934 段全重斷 199ms**（rebuild_full 髒段 15934/15934）；打包（pack）僅 4.4ms——
+增量刀選點由量測決定，不靠猜。
+
+## 刀 1（表格槽位跨 derive 搬運）——slots-layout 190.8 → 0.0ms
+
+`table_map::build_slots` 帶入上一次槽序列，逐表以 `TableLayout::same_layout_input` 比對
+本次建槽輸入與上次 `src` 快照全軸（input／avail_w／line_h／measurer／巢狀深度）。
+正當性＝純函數復用（`layout_table` 對這五軸是純函數，`TableLayout` 自 t_c2bbcb38 起原樣
+存 src）；任一軸對不上／`src` 缺失／表序長度不符 ⇒ 保守全量重建。頁首頁尾與診斷鏡像
+槽不參與搬運。
+
+## 刀 2（斷行快取指紋播種）——break_para 199 → 0.0ms（髒段 15934/15934 → 0/15934）
+
+`LayoutEngine::with_breaks_grid_carry` 以 `(text, breaks, 逐段可用寬, size, advance_scale,
+punct_arm)` 六軸指紋播種快取（`break_para(i)` 對此六軸是純函數）；寬軸四軸（page_w／左右
+邊距／字級／行距）或 `sections` 本體任一變 ⇒ 整批不搬（全清守門比照 update_pack_params
+8d8d6c4）；`para_index` 漂移煞車鎖住段數變更態。修後實錄：`rebuild_full 5.8ms（break 0.0
+＋ pack 5.8，髒段 0/15934）`。
+
+## 考卷與鑑別（先紅後綠實錄）
+
+- `r1d_slot_carry` 3 盞：修前燈 2 紅（`reused=0 built=0`），修後全綠。
+- `r1d_break_carry` 5 盞：修前燈 2 紅（`reused=0 built=2`），修後全綠；兩卷皆含 byte 級
+  同形主鎖（編輯態 vs save/reopen 逐頁顯示列表＋頁數＋存檔位元組）與「髒段／髒表不許
+  搬」方向鎖。回塞鎖 `R1D_SLOT_CARRY_BUGGY`／`R1D_BREAK_CARRY_BUGGY` ＋
+  `scripts/r1d_carry_buggy_replay.sh`。
+- 無損零回退：`cargo test --workspace` 139 項 test result 全 ok／0 failed（刀 2 落地態）。
+
+## run 6 五項數字（rounds=8；門檻判定歸 PM）
+
+| 動作 p95 | run 5（基線） | **run 6（刀1＋刀2）** | 門檻 | 狀態 |
+|---|---|---|---|---|
+| (a) SetParagraphStyle bug｜synth | 868｜450 | **735｜139** | ≤50ms | ❌（15×／2.8×） |
+| (b) undo() bug｜synth | 880｜421 | **711｜127** | ≤50ms | ❌（14×／2.5×） |
+| (c) InsertText bug｜synth | 169｜94 | **250｜99** | ≤169ms 不劣化 | ⚠️（見下注） |
+| (d) FormatTextRange bug｜synth | 881｜441 | **549｜137** | ≤50ms | ❌（11×／2.7×） |
+| (e) 零編輯存檔 bug｜synth | 11.8｜0.57 | **16.0｜0.54** | <1.5s | ✅ |
+
+⚠️ (c) 注（誠實記帳）：(c) 走非結構增量臂（`InsertText` **不經** `rebuild_derived`，
+本刀零觸及），250 vs 基線 169 與本刀變更無因果路徑，判為機側雜音機會高；續工首項
+＝隔離重跑確認（若穩定劣化需查 `reflow_step` 面）。
+
+## 刀 3／刀 4 前的誠實地形圖（bug65649 編輯 rebuild 剖面，post-刀2）
+
+`project_parts 197 ＞ notes 225（build_note_entries 63 ＋ note_pass 49×3）＞ 
+slots-premap+input+images ~100（premap 14＋input 12＋圖片帶 ~74）＞ cascade 84 ＞ 
+baselines 54 ＞ layout_build 9.5 ＋ pack 5.8`。
+
+**PM 決策點（卡面 ROI 修正）**：刀 3（notes 增量化）上限 ~210ms、刀 4（投影層）上限
+~250ms，全落地後 bug65649 (a) 預估仍 ~270-330ms——**卡面四刀不足以把 bug65649 壓到
+ 50ms**；要達標必須增量 `project_parts`（197ms，ooxml 正典投影全量重解析）與
+`baselines`（54ms，15MB 明文快照重建），兩者不在卡面四刀清單內（`baselines` 屬 
+rebuild 帳單、投影屬 `core/ooxml` 深水区）。合成 503 頁則有實機Chance 達標
+（(a) 139 － 刀3 ~90 － 投影增量 ~50 ≈ 50ms 級）。
+
+## 附報單（非本刀病灶，禁區另卡交 PM）
+
+`mutation.rs` 的 `InsertBreak` 帶 `structural=false`：插 br-page 只改 parts 明文、不觸
+`rebuild_derived` ⇒ `breaks` 表不進版面 ⇒ 編輯態 190 頁 vs 存檔重開態 191 頁
+（雙 BUGGY 鎖回塞態同紅＝先於本刀存在）。`mutation.rs` 屬本卡禁區，未動。
