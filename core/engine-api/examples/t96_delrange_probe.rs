@@ -77,12 +77,41 @@ fn classify_branch(xml: &[u8], para: usize, start_cp: usize, end_cp: usize) -> O
     })
 }
 
-/// 找掛號段：文字以 `3.1.` 起頭且含俄文「 Cena」（卡面口徑的觀察點，自己實測坐實）。
-fn find_marker_para(engine: &Engine) -> Option<usize> {
-    (0..engine.paragraph_count().min(120)).find(|&p| {
-        let t = engine.paragraph_text(p).unwrap_or_default();
-        t.starts_with("3.1.") && t.contains("Цена")
-    })
+/// 找掛號段：**純結構指紋**定位（隱私鐵律：考卷與探針零內文，故不引用任何文件文字）。
+/// 判準見 `para_is_marker`（逐值釘死 `total_cp=363`／`text_nodes=21`＋段內含 `<w:tab/>`）；
+/// 呼叫端另有段序號釘死防漂移。
+fn find_marker_para(engine: &Engine, xml: &[u8]) -> Option<usize> {
+    (0..engine.paragraph_count().min(120)).find(|&p| para_is_marker(xml, p))
+}
+
+/// 掛號段的結構指紋判準（探針與考卷共用同一口徑）。
+///
+/// **逐值釘死**而非寬鬆下限：實測教訓——首版用 `total_cp >= 200 && text_nodes >= 15`
+/// 的寬鬆條件，選到比第 42 段更早的另一條合格段，該段編輯點不再跨 `<w:t>` 邊界、
+/// 且路徑不受本卡回塞鎖控制，燈 2／燈 3 立刻紅（段身分漂移＝量的不是同一件事）。
+/// 故指紋必與探針實錄**逐值相等**。
+fn para_is_marker(xml: &[u8], para: usize) -> bool {
+    let Ok((p_span, _)) = find_paragraph_span(xml, para) else {
+        return false;
+    };
+    let analysis = analyze_paragraph(xml, p_span);
+    let slice = &xml[p_span.start..p_span.end];
+    analysis.total_cp == 363 && analysis.text_nodes.len() == 21 && byte_count(slice, b"<w:tab") >= 1
+}
+
+/// 計算 `haystack` 內 `needle` 出現次數（純結構計數，不碰文字內容）。
+fn byte_count(haystack: &[u8], needle: &[u8]) -> usize {
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i + needle.len() <= haystack.len() {
+        if &haystack[i..i + needle.len()] == needle {
+            n += 1;
+            i += needle.len();
+        } else {
+            i += 1;
+        }
+    }
+    n
 }
 
 /// 同形判定：回傳 `Some(分頁清單, 頁數A, 頁數C, save收斂)`。
@@ -173,8 +202,12 @@ fn main() {
         base.paragraph_count()
     );
 
-    let para = find_marker_para(&a).expect("找不到 3.1. 掛號段（workload 變動？老實記帳）");
-    let xml = a.part(PART).expect("無 document.xml").to_vec();
+    let xml0 = a.part(PART).expect("無 document.xml").to_vec();
+    let para = find_marker_para(&a, &xml0).expect("找不到掛號段（workload 變動？老實記帳）");
+    // 釘死段序號（純度量，零內文）：指紋若漂到別段，探針立刻拆穿，而不是把
+    // 「另一條也合格的段」的分歧頁數當成卡面口徑的觀察點。
+    assert_eq!(para, 42, "掛號段指紋漂到第 {para} 段（應為第 42 段）");
+    let xml = xml0;
     let (p_span, _) = find_paragraph_span(&xml, para).expect("段定位失敗");
     let analysis = analyze_paragraph(&xml, p_span);
     println!(

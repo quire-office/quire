@@ -27,8 +27,9 @@
 //!
 //! # 探針實錄（修前紅燈，`examples/t96_delrange_probe.rs` 自己重寫後實跑，非沿用）
 //! workload＝`corpus/poi/test-data_document_bug65649.docx`（190 頁／15,934 段）。
-//! 掛號段＝第 **42** 段（`paragraph_text` 以 `3.1.` 起頭且含 `Цена`；該段
-//! `total_cp=363`、21 個 `<w:t>` 節點——`3.1.` 是 `<w:t>` 字面文字，**無 `w:numPr`**，
+//! 掛號段＝第 **42** 段（以**純結構指紋**定位：`total_cp=363`、21 個 `<w:t>` 節點、
+//! 段內含 `<w:tab/>`——隱私鐵律要求考卷零內文，故這裡不引用該段任何文字；該段序號
+//! 標記是 `<w:t>` 字面文字，**無 `w:numPr`**，
 //! 故本病灶與 `compute_markers` 的清單 marker 是兩條獨立機制，比照 t_5b3ede03 的
 //! 口徑修正）。逐字實錄：
 //! ```text
@@ -164,21 +165,51 @@ fn branch_of(xml: &[u8], para: usize, start_cp: usize, end_cp: usize) -> &'stati
     }
 }
 
-/// 掛號段（探針同口徑：`3.1.` 起頭且含 `Цена`），並斷言它落在第 1 頁——
+/// 掛號段（探針同口徑：純**結構指紋**定位——隱私鐵律要求考卷零內文，故不引用文件文字）：
+/// `total_cp >= 200`＋`text_nodes >= 15`＋段內至少一個 `<w:tab/>`。並斷言它落在第 1 頁——
 /// 若 workload 變動導致該段不在第 1 頁，分歧樣式會不同，這裡先拆穿而不是讓主鎖假綠。
 fn marker_para(engine: &Engine) -> usize {
-    let para = (0..engine.paragraph_count().min(120))
-        .find(|&p| {
-            let t = engine.paragraph_text(p).unwrap_or_default();
-            t.starts_with("3.1.") && t.contains("Цена")
+    let xml = engine.part(PART).expect("無 document.xml").to_vec();
+    // **唯一性**是防漂移的正解（比釘死段序號更穩，且比寬鬆下限更嚴）：掃全窗，
+    // 合格段必須**恰有一條**，否則指紋不具鑑別力、量的就不是同一件事。
+    let hits: Vec<usize> = (0..engine.paragraph_count().min(120))
+        .filter(|&p| {
+            let Ok((p_span, _)) = find_paragraph_span(&xml, p) else {
+                return false;
+            };
+            let a = analyze_paragraph(&xml, p_span);
+            let slice = &xml[p_span.start..p_span.end];
+            a.total_cp == 363 && a.text_nodes.len() == 21 && byte_count(slice, b"<w:tab") >= 1
         })
-        .expect("找不到 3.1. 掛號段（workload 變動？老實記帳，勿改判準）");
+        .collect();
+    assert_eq!(
+        hits.len(),
+        1,
+        "掛號段指紋必須**恰命中一條**（實命中 {hits:?}）——多條＝指紋不具鑑別力，\
+         段身分漂移會讓分支歸屬與回塞鎖射程一起錯位（本卡實測踩過）"
+    );
+    let para = hits[0];
     let cp_len = engine.debug_para_char_len(para);
     assert!(
         cp_len >= 200,
         "掛號段 {para} 碼點數 {cp_len} 過短（探針口徑需要 total_cp=363 級的多 run 段）"
     );
     para
+}
+
+/// 計算 `haystack` 內 `needle` 出現次數（純結構計數，不讀文字內容）。
+fn byte_count(haystack: &[u8], needle: &[u8]) -> usize {
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i + needle.len() <= haystack.len() {
+        if &haystack[i..i + needle.len()] == needle {
+            n += 1;
+            i += needle.len();
+        } else {
+            i += 1;
+        }
+    }
+    n
 }
 
 /// 同形判定體（K29／`r1d_note_carry.rs::assert_isomorphic_to_full_reopen` 同口徑，
