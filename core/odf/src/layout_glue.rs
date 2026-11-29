@@ -1243,4 +1243,3 @@ fn attr_text_style_name(e: &BytesStart<'_>) -> Option<String> {
     }
     None
 }
-

@@ -24,7 +24,9 @@ fn read_file_bounded(path: &Path) -> std::io::Result<Vec<u8>> {
             ),
         ));
     }
-    let cap = usize::try_from(meta.len()).unwrap_or(0).min(16 * 1024 * 1024);
+    let cap = usize::try_from(meta.len())
+        .unwrap_or(0)
+        .min(16 * 1024 * 1024);
     let mut buf = Vec::with_capacity(cap);
     let mut limited = file.take(MAX_INPUT_FILE_BYTES + 1);
     limited.read_to_end(&mut buf)?;

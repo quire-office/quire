@@ -197,4 +197,3 @@ pub(crate) fn resolve_general_ref(r: &quick_xml::events::BytesRef<'_>) -> Result
         .map(|s| s.into_owned())
         .map_err(|e| OdfError::Xml(e.to_string()))
 }
-

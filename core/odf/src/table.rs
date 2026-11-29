@@ -731,7 +731,8 @@ pub fn read_body_tables(
                                     r.cells.push(cell);
                                 }
                             } else {
-                                ctx.col_cursor = ctx.col_cursor.saturating_add(1).min(MAX_TABLE_COLS);
+                                ctx.col_cursor =
+                                    ctx.col_cursor.saturating_add(1).min(MAX_TABLE_COLS);
                             }
                         }
                     }

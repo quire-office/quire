@@ -120,21 +120,14 @@ fn esc(s: &str, out: &mut String) {
 fn is_allowed_raster_mime(mime: &str) -> bool {
     matches!(
         mime.trim().to_ascii_lowercase().as_str(),
-        "image/png"
-            | "image/jpeg"
-            | "image/gif"
-            | "image/webp"
-            | "image/bmp"
-            | "image/tiff"
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/bmp" | "image/tiff"
     )
 }
 
 fn is_valid_base64(data: &str) -> bool {
     !data.is_empty()
         && data.bytes().all(|b| {
-            b.is_ascii_alphanumeric()
-                || matches!(b, b'+' | b'/' | b'=')
-                || b.is_ascii_whitespace()
+            b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=') || b.is_ascii_whitespace()
         })
 }
 
