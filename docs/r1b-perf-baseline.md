@@ -388,3 +388,83 @@ roundtrip fixtures 22/22＋corpus 399/399 byte-identical；`check-layering.sh`�
 clippy `-D warnings`／fmt／wasm32 check／goldens 全綠；`r1d_note_carry` 正常態
 7/7（含解 ignore 的燈 5b）、`R1D_NOTE_CARRY_BUGGY=1` 回塞態燈 2 仍必紅（速度鎖
 與語意鎖正交未破壞）。回塞鑑別：`INSERT_TEXT_STRUCTURAL_BUGGY=1` ⇒ 燈 5b 必紅。
+
+---
+
+# t_960ab0f8（DeleteRange 同段局部刪除標 structural=true）——代價記帳
+
+**改動面**：`core/engine-api/src/mutation.rs` 的 `Mutation::DeleteRange` 臂**同段
+局部刪除**兩個分支（`replace_span` 命中／同段 else 整段重建）tuple 第 7 欄
+`structural` `false → true`（另加 `delete_range_structural_buggy()` 回塞鎖）。
+刪除臂由「增量回填」改走 `rebuild_derived()`。修復的是與 t_5b3ede03（`InsertText`）
+**同一個機械成因**的另一個編輯方向：`extract_para_text_from_xml` 只串 `<w:t>`、
+`<w:tab/>`／`<w:br/>`／run 邊界不採集、整段壓進 `runs[0]` ⇒ 編輯態融成一條 run、
+存檔重開態才由 `derive()` 正確分列。跨段刪除分支（已是 `true`）零觸碰。
+
+## 【卡面口徑修正（誠實記帳）】記帳目標不是「(b) DeleteRange 那條」
+
+卡面寫「(b) DeleteRange 那條的 p95 會上升」。實查本卷（`examples/r1b_rebuild_bench.rs`）：
+**(b) 是 `undo()`**，且**本卷從頭到尾沒有 DeleteRange 這條**——五項原名是
+(a) SetParagraphStyle／(b) undo()／(c) InsertText／(d) FormatTextRange／(e) 零編輯
+save_docx()，t_8f027c1b 加 (f) InsertBreak，t_5b3ede03 只改了 (c) 的標籤。**卡面的
+「(b) DeleteRange」不存在**，照它記帳會把 undo 的帳記到刪除頭上（且 (b) 確實受本卡
+影響——(f) 與我新增的 (g) 每輪都呼叫 undo 還穩態）。
+
+處置：**新開一條真測**——(g) `DeleteRange(同段)`，比照 (f) 的穩態紀律（計時內只計
+`apply_mutation`、計時外 `undo()` 還原，免「文件被逐輪刪短」污染 p95），而非把既有
+某一項改標籤充數。故下文 (g) 是本卡新增項，**沒有「修前收線值」可對照**（修前 bench
+根本沒量過刪除）；下表「回塞態」欄即逐字復刻修前代碼路徑的實測，充當修前代理值，
+這是本卡能給的最誠實口徑。
+
+## bench 實測（R1B_ROUNDS=8，p95 ms；同機同條件，兩態各跑一次）
+
+| 項 | 修後（正常態） | 回塞態（`DELETE_RANGE_STRUCTURAL_BUGGY=1`＝修前路徑） | 倍率 |
+|---|---|---|---|
+| (g) DeleteRange(同段) bug65649 | **448.04** | **146.32** | **3.06×** |
+| (g) DeleteRange(同段) synth503 | **67.41** | **37.36** | **1.80×** |
+
+對照族（正常態 p95，bug65649｜synth503）——證明 (g) 已與「觸發 rebuild_derived」
+同族齊平，不再是一條「便宜但錯」的旁路：
+
+| 項 | bug65649 正常｜回塞 | synth503 正常｜回塞 |
+|---|---|---|
+| (a) SetParagraphStyle | 371.65｜396.61 | 66.73｜68.75 |
+| (b) undo() | 357.37｜363.74 | 66.22｜74.18 |
+| (c) InsertText | 435.46｜446.74 | 82.87｜72.30 |
+| (d) FormatTextRange | 448.63｜451.29 | 82.88｜70.14 |
+| (f) InsertBreak(Page) | 378.38｜367.15 | 67.25｜69.17 |
+| (e) 零編輯 save_docx() | 12.02｜11.56 | 0.55｜0.59 |
+
+判讀（四條，不粉飾）：
+
+1. **鑑別力坐實且孤立**：只有 (g) 在兩態間大改（bug 3.06×、synth 1.80×），
+   (a)(b)(c)(d)(e)(f) 六項兩態差異全在跑動雜訊內。⇒ 本卡的 `structural` 旗標是
+   那條增量的、可分離的因果變因，沒有順手改到別的臂。
+2. **雜訊地板須記帳**：同機兩輪之間，未被本卡觸及的 (a) bug 態測得 371.65 vs
+   396.61（≈6.7%）、(b) 357.37 vs 363.74（≈1.8%）——這是本機器的重複性地板，
+   故本卡只宣稱「(g) 的 3.06× 遠超雜訊地板」，不宣稱其他項「零變動」。
+3. **修後 (g) 與 rebuild 族齊平**：bug 態 (a) 371.65｜(b) 357.37｜(c) 435.46｜
+   (d) 448.63｜(f) 378.38｜(g) 448.04——刪除與打字／格式化同價，單一真相紀律沒有
+   特殊旁路。synth 態六項 66–83ms 同理齊平。
+4. **刪除延遲門檻（PM 卡面 `SetParagraphStyle／undo p95 < 50ms`）bug 態必不達標，
+   屬正當變動而非回退**：回塞態 (g) 146.32ms 已是「錯的快」（丟失派生層重投影）；
+   要壓回門檻是 **R1-e（t_b56e399f）** 的軸（增量臂補 run 邊界＋tab／br 語意的誠實
+   重投影，或把 rebuild 收小成髒段 neighbourhood），不是把本卡旗標退回去。本卡依
+   「寧可標 true 走慢但正確」取捨落地，代價如上開列。
+
+**隨貨工具缺口老實報**：bench 的「模式＝」標籤只掃 `R1B_BUGGY`／`R1B_NOTE_SEED_BUGGY`／
+`R1B_PACK_CACHE_BUGGY` 三支 env，**不認得本卡的 `DELETE_RANGE_STRUCTURAL_BUGGY`**，
+故回塞態那輪仍印「模式＝正常態（局部 derive＋種子化收斂＋打包快路徑）」。數字有效
+（env 在 `apply_mutation` 呼叫當下被讀），只是標籤誤導；本記帳以 (g) 的 146.32 佐證
+回塞確實生效。修標籤需動 bench 的模式判定面（不在本卡射程，交 PM 決定是否順手）。
+
+**零回退佐證**：`cargo test --workspace` **1201 passed／0 failed／2 ignored**
+（＝t_5b3ede03 收線態 1197＋本卡淨新增 4 盞 r1g，**基線一條不掉**）；roundtrip
+fixtures **22/22**＋corpus **399/399** byte-identical；`check-layering.sh`／
+clippy `-D warnings`／fmt／wasm32 七 crate check／goldens（shaping 12／pagination 4／
+tables 5）全綠（八閘逐閘留痕 `GATE_SUMMARY fail=0`）。正交性親跑：本卡投藥後
+`r1d_note_carry`／`r1f_insert_break_structural`／`r1b_note_seed` 三卷**全綠**——
+起手預掃「`relayout_calls()` 恆 0 型反向鎖」全庫載體皆 `InsertText`、`DeleteRange`
+零命中，實測驗證無需改任何別卡考卷口徑。回塞鑑別：
+`scripts/delete_range_structural_buggy_replay.sh` ⇒ 燈 1＋燈 2 必紅、燈 3／燈 4
+兩態自證綠。

@@ -65,7 +65,7 @@ for t in r1d_note_carry r1f_insert_break_structural r1b_note_seed; do
     if cargo test -p quire-engine --test "$t" -- --test-threads=1 2>&1 | grep -q "test result: ok"; then
         echo "✓ $t 綠"
     else
-        echo "✗ $t 在本卡投藥後爆紅——本卡預扫黑名單是零命中，紅了必須如實上報而非偷改別卡口徑"
+        echo "✗ $t 在本卡投藥後爆紅——本卡預掃黑名單是零命中，紅了必須如實上報而非偷改別卡口徑"
         rc=1
     fi
 done

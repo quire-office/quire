@@ -44,7 +44,7 @@
 //!    對上了；它先前被點名的「無可複現證據」問題由本卷隨貨探針補足。
 //! 2. **分支 ②（else 整段重建）是獨立實紅**：分歧頁數 **2**，與分支 ① 的 11 頁不同量。
 //!    卡面把兩分支一起點名屬實，但兩者的紅**不是同一筆觀測**，故本卷燈 1／燈 2 分開立鎖
-//!    ——只改一條分支的「半套修復」会被燈 2 抓紅。
+//!    ——只改一條分支的「半套修復」會被燈 2 抓紅。
 //! 3. `relayout=0` 與 `save_converged=true`：前者證明派生層確實沒被重建（排除「同形只是
 //!    因為兩邊都沒跑」的恆真假綠），後者證明病灶純在**編輯態顯示列表**，存檔位元組不受
 //!    本旗標影響（無損軸由 K29／roundtrip corpus 守，見燈 4）。
@@ -68,7 +68,7 @@
 //!   的反轉口徑：單向「恆 0」的反向鎖會把正確行為鎖死，故做成正鎖。
 //! - 燈 4（**回塞鑑別＋無損邊界鎖**）：正常態三軸必綠、回塞態同形軸必紅（逐字復刻修前
 //!   世界，env 用 `EnvFlag` **逐字還原**）；兩態皆斷 `roundtrip_check` 過且改動 part
-//!   ⊆ `word/document.xml`——標 true 不該讓刪除多动別的 part（過度修復防護）。
+//!   ⊆ `word/document.xml`——標 true 不該讓刪除多動別的 part（過度修復防護）。
 //!
 //! # 鑑別回塞
 //! `DELETE_RANGE_STRUCTURAL_BUGGY=1`（由 `scripts/delete_range_structural_buggy_replay.sh`
@@ -258,7 +258,7 @@ fn assert_only_document_xml_changed(engine: &Engine, label: &str) {
         .collect();
     assert!(
         strayed.is_empty(),
-        "{label}：局部刪除多动別的 part（過度修復？）：{strayed:?}"
+        "{label}：局部刪除多動別的 part（過度修復？）：{strayed:?}"
     );
 }
 
@@ -301,7 +301,7 @@ fn lamp1_replace_span_delete_isomorphic_to_reopen() {
         "燈 1（主鎖）：{}",
         mismatch.unwrap_or_default()
     );
-    // 無損邊界同燈自證：編輯態與存檔態同形之外，刪除也不該多动別的 part。
+    // 無損邊界同燈自證：編輯態與存檔態同形之外，刪除也不該多動別的 part。
     let mut e = Engine::from_docx_bytes(BUG65649).expect("開檔失敗");
     settle(&mut e);
     delete_range(&mut e, para, SPAN_START, SPAN_END);
