@@ -3759,30 +3759,54 @@ impl Engine {
             _ => unreachable!("K29c Mutation 不應進入 Slice 1/2 主幹"),
         };
 
+        let prev_part = self.doc.parts.get(&part_name).cloned();
+        let prev_touched = self.touched.clone();
+
         // [K29A_BUGGY_POINT_1: PARTS_WRITEBACK]
         self.doc.parts.insert(part_name.clone(), new_xml);
 
         // 維護 touched 白名單（若位元組與開檔完全相同則自動退場）
-        if let (Some(cur), Some(baseline)) = (
-            self.doc.parts.get(&part_name),
-            self.part_baselines.get(&part_name),
-        ) {
-            if cur == baseline {
-                self.touched.remove(&part_name);
-            } else {
-                self.touched.insert(part_name.clone(), ());
-            }
+        if self.doc.parts.get(&part_name) == self.part_baselines.get(&part_name) {
+            self.touched.remove(&part_name);
+        } else {
+            self.touched.insert(part_name.clone(), ());
         }
 
         // [K29B_BUGGY_POINT_1: STRUCTURAL_REBUILD]
         let skip_structural_rebuild = false;
         if structural && !skip_structural_rebuild {
-            self.rebuild_derived()
-                .map_err(|e| MutationError::Engine(e.to_string()))?;
+            if let Err(e) = self.rebuild_derived() {
+                match prev_part {
+                    Some(b) => {
+                        self.doc.parts.insert(part_name, b);
+                    }
+                    None => {
+                        self.doc.parts.remove(&part_name);
+                    }
+                }
+                self.touched = prev_touched;
+                return Err(MutationError::Engine(e.to_string()));
+            }
         } else if let Some(affected_para) = affected_para {
             // 同步記憶體語義模型
+            let span_res =
+                find_paragraph_span(self.doc.parts.get(&part_name).unwrap(), affected_para);
+            let (updated_p_span, _) = match span_res {
+                Ok(v) => v,
+                Err(e) => {
+                    match prev_part {
+                        Some(b) => {
+                            self.doc.parts.insert(part_name, b);
+                        }
+                        None => {
+                            self.doc.parts.remove(&part_name);
+                        }
+                    }
+                    self.touched = prev_touched;
+                    return Err(e);
+                }
+            };
             let updated_xml = self.doc.parts.get(&part_name).unwrap();
-            let (updated_p_span, _) = find_paragraph_span(updated_xml, affected_para)?;
             let new_para_text = extract_para_text_from_xml(updated_xml, updated_p_span);
 
             let _ = self.replace_paragraph_text(affected_para, &new_para_text);
@@ -3827,6 +3851,7 @@ impl Engine {
         };
 
         self.undo_stack.push(undo_entry);
+        self.trim_undo_stack();
         // R1-a（t_2ecfe8ca）缺陷本體：這裡的無條件 `redo_stack.clear()` 對新操作
         // 是標準語義（iron rule 1，照留），但 redo() 重放時走同一條尾巴，重放
         // 第一筆就把整個 redo 棧清空，棧頂之後的 entries 全滅 ⇒ 多步 redo
@@ -3858,45 +3883,94 @@ impl Engine {
         })
     }
 
-    /// 復原頂端操作。
+    /// 限制 `undo_stack` 記憶體上限，防止大檔連續編輯造成 WASM OOM（至少保留最新一筆）。
+    pub(crate) fn trim_undo_stack(&mut self) {
+        const MAX_UNDO_ENTRIES: usize = 200;
+        const MAX_UNDO_BYTES: usize = 128 * 1024 * 1024;
+        while self.undo_stack.len() > MAX_UNDO_ENTRIES {
+            self.undo_stack.remove(0);
+        }
+        let mut total_bytes: usize = self
+            .undo_stack
+            .iter()
+            .map(|e| {
+                e.inverse_ops
+                    .iter()
+                    .flat_map(|inv| inv.xml_patches.iter())
+                    .map(|p| p.original_slice.len())
+                    .sum::<usize>()
+            })
+            .sum();
+        while self.undo_stack.len() > 1 && total_bytes > MAX_UNDO_BYTES {
+            let removed = self.undo_stack.remove(0);
+            let removed_bytes: usize = removed
+                .inverse_ops
+                .iter()
+                .flat_map(|inv| inv.xml_patches.iter())
+                .map(|p| p.original_slice.len())
+                .sum();
+            total_bytes = total_bytes.saturating_sub(removed_bytes);
+        }
+    }
+
+    /// 復原頂端操作（原子回滾＋span 邊界驗證）。
     pub fn undo(&mut self) -> Result<Option<MutationOutcome>, MutationError> {
         let entry = match self.undo_stack.pop() {
             Some(e) => e,
             None => return Ok(None),
         };
 
+        let mut prev_parts: Vec<(String, Option<Vec<u8>>)> = Vec::new();
+        let prev_touched = self.touched.clone();
         let mut affected_parts = Vec::new();
+        let mut apply_err: Option<MutationError> = None;
 
-        for inv in entry.inverse_ops.iter().rev() {
+        'undo_apply: for inv in entry.inverse_ops.iter().rev() {
             for patch in inv.xml_patches.iter().rev() {
-                let xml = self.doc.parts.get_mut(&patch.part_name).ok_or_else(|| {
-                    MutationError::XmlPatchRejected {
+                let Some(xml_cur) = self.doc.parts.get(&patch.part_name).cloned() else {
+                    apply_err = Some(MutationError::XmlPatchRejected {
                         detail: format!("找不到 part {}", patch.part_name),
-                    }
-                })?;
-
-                let mut restored_xml = Vec::with_capacity(
-                    xml.len() + patch.original_slice.len()
-                        - (patch.applied_span.end - patch.applied_span.start),
-                );
-                restored_xml.extend_from_slice(&xml[..patch.applied_span.start]);
+                    });
+                    break 'undo_apply;
+                };
+                if patch.applied_span.start > patch.applied_span.end
+                    || patch.applied_span.end > xml_cur.len()
+                {
+                    apply_err = Some(MutationError::XmlPatchRejected {
+                        detail: format!(
+                            "undo span 越界：{}..{} 超出 {} 長度 {}",
+                            patch.applied_span.start,
+                            patch.applied_span.end,
+                            patch.part_name,
+                            xml_cur.len()
+                        ),
+                    });
+                    break 'undo_apply;
+                }
+                prev_parts.push((patch.part_name.clone(), Some(xml_cur.clone())));
+                let removed_len = patch.applied_span.end - patch.applied_span.start;
+                let cap = xml_cur
+                    .len()
+                    .saturating_sub(removed_len)
+                    .saturating_add(patch.original_slice.len());
+                let mut restored_xml = Vec::with_capacity(cap);
+                restored_xml.extend_from_slice(&xml_cur[..patch.applied_span.start]);
                 restored_xml.extend_from_slice(&patch.original_slice);
-                restored_xml.extend_from_slice(&xml[patch.applied_span.end..]);
+                restored_xml.extend_from_slice(&xml_cur[patch.applied_span.end..]);
                 // [K29A_BUGGY_POINT_2: UNDO_XML_RESTORE]
-                *xml = restored_xml;
+                self.doc.set_part(&patch.part_name, restored_xml);
 
                 affected_parts.push(patch.part_name.clone());
             }
-            // 容器層生命週期逆動作（K29c M5.1／M5.3）：本次會話新增的媒體
-            // part 在 Undo 時移除；新增 part 不進 part_baselines，移除後自然
-            // 回到開檔 part 集合。
             for life in inv.part_lifecycle_inverse.iter().rev() {
                 match life {
                     PartLifecycleInverse::RemoveSynthesizedPart(name) => {
+                        prev_parts.push((name.clone(), self.doc.parts.get(name).cloned()));
                         self.doc.remove_part(name);
                         self.touched.remove(name);
                     }
                     PartLifecycleInverse::RestoreRemovedPart { name, bytes } => {
+                        prev_parts.push((name.clone(), self.doc.parts.get(name).cloned()));
                         self.doc.set_part(name, bytes.clone());
                         self.touched.insert(name.clone(), ());
                         affected_parts.push(name.clone());
@@ -3905,23 +3979,43 @@ impl Engine {
             }
         }
 
+        if let Some(err) = apply_err {
+            for (name, prev) in prev_parts.into_iter().rev() {
+                match prev {
+                    Some(b) => self.doc.set_part(&name, b),
+                    None => {
+                        self.doc.remove_part(&name);
+                    }
+                }
+            }
+            self.touched = prev_touched;
+            self.undo_stack.push(entry);
+            return Err(err);
+        }
+
         // touched 自動退場機制
         for part_name in &affected_parts {
-            if let (Some(cur), Some(baseline)) = (
-                self.doc.parts.get(part_name),
-                self.part_baselines.get(part_name),
-            ) {
-                if cur == baseline {
-                    self.touched.remove(part_name);
-                } else {
-                    self.touched.insert(part_name.clone(), ());
-                }
+            if self.doc.parts.get(part_name) == self.part_baselines.get(part_name) {
+                self.touched.remove(part_name);
+            } else {
+                self.touched.insert(part_name.clone(), ());
             }
         }
 
-        // K29b：結構／樣式／清單修補後以 parts 重建全部派生層。
-        self.rebuild_derived()
-            .map_err(|e| MutationError::Engine(e.to_string()))?;
+        // K29b：結構／樣式／清單修補後以 parts 重建全部派生層；失敗時完整回滾。
+        if let Err(e) = self.rebuild_derived() {
+            for (name, prev) in prev_parts.into_iter().rev() {
+                match prev {
+                    Some(b) => self.doc.set_part(&name, b),
+                    None => {
+                        self.doc.remove_part(&name);
+                    }
+                }
+            }
+            self.touched = prev_touched;
+            self.undo_stack.push(entry);
+            return Err(MutationError::Engine(e.to_string()));
+        }
 
         self.redo_stack.push(entry);
 
@@ -3980,33 +4074,51 @@ impl Engine {
 
         // Redo 藉由重新執行原語義操作或逆向補丁（replay=true＝不觸棧尾巴）。
         let mut replay_result: Result<(), MutationError> = Ok(());
+        let mut touched_parts: Vec<String> = Vec::new();
+        let mut reversibility = entry.reversibility.clone();
+        let mut caret_after = entry.caret_after;
         for inv in &entry.inverse_ops {
             match &inv.semantic_inverse {
                 SemanticInverseOp::Mutation(m) => {
-                    if let Err(e) = self.apply_mutation_inner(m.clone(), true) {
-                        replay_result = Err(e);
-                        break;
+                    match self.apply_mutation_inner(m.clone(), true) {
+                        Ok(outcome) => {
+                            for p in outcome.touched_parts {
+                                if !touched_parts.contains(&p) {
+                                    touched_parts.push(p);
+                                }
+                            }
+                            if outcome.caret_after.is_some() {
+                                caret_after = outcome.caret_after;
+                            }
+                            reversibility = outcome.reversibility;
+                        }
+                        Err(e) => {
+                            replay_result = Err(e);
+                            break;
+                        }
                     }
                 }
             }
         }
 
-        // 放回保管棧（失敗路徑同樣放回＝原子性底線）。現行重放臂不往
-        // redo_stack push（push 由 undo() 獨佔），若未來出現 push 亦無損併回。
+        // 放回保管棧（失敗路徑同樣放回＝原子性底線，並把失敗的 entry 放回棧頂）。
         if shield {
             let pushed_during_replay = std::mem::replace(&mut self.redo_stack, preserved);
             if !pushed_during_replay.is_empty() {
                 self.redo_stack.extend(pushed_during_replay);
             }
         }
-        replay_result?;
+        if let Err(e) = replay_result {
+            self.redo_stack.push(entry);
+            return Err(e);
+        }
 
         Ok(Some(MutationOutcome {
             events: Vec::new(),
-            touched_parts: vec!["word/document.xml".to_string()],
+            touched_parts,
             inverse: Vec::new(),
-            caret_after: entry.caret_after,
-            reversibility: ReversibilityLevel::StrictByteReversible,
+            caret_after,
+            reversibility,
         }))
     }
 }

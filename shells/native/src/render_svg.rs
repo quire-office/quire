@@ -117,6 +117,34 @@ fn esc(s: &str, out: &mut String) {
     }
 }
 
+fn is_allowed_raster_mime(mime: &str) -> bool {
+    matches!(
+        mime.trim().to_ascii_lowercase().as_str(),
+        "image/png"
+            | "image/jpeg"
+            | "image/gif"
+            | "image/webp"
+            | "image/bmp"
+            | "image/tiff"
+    )
+}
+
+fn is_valid_base64(data: &str) -> bool {
+    !data.is_empty()
+        && data.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'+' | b'/' | b'=')
+                || b.is_ascii_whitespace()
+        })
+}
+
+fn is_valid_dasharray(dash: &str) -> bool {
+    !dash.trim().is_empty()
+        && dash
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b',') || b.is_ascii_whitespace())
+}
+
 /// 單頁顯示列表 → 完整 SVG 字串（座標單位即 pt，viewBox 與頁面同尺寸）。
 pub fn page_to_svg(dl: &PageDisplayList) -> String {
     let mut s = String::new();
@@ -251,6 +279,14 @@ fill=\"#{r:02x}{g:02x}{b:02x}\" fill-opacity=\"{a:.3}\"/>"
                 alt,
                 duotone: _, // K19：data_b64 已是變換後像素（宣告欄僅診斷透傳）。
             } => {
+                if !is_allowed_raster_mime(mime) || !is_valid_base64(data_b64) {
+                    // 安全護欄：拒絕非白名單 MIME（含 image/svg+xml）或非法 base64，回退灰底佔位框。
+                    let _ = writeln!(
+                        s,
+                        "<rect x=\"{x:.1}\" y=\"{y:.1}\" width=\"{w:.1}\" height=\"{h:.1}\" fill=\"#f0f0f0\" stroke=\"#cccccc\" stroke-width=\"0.5\"/>"
+                    );
+                    continue;
+                }
                 // K4c-image：真像素直出（取代同位灰底佔位框）。
                 // preserveAspectRatio="none"＝像素拉伸到 extent 框（LO 同款
                 // 近似：wp:extent 就是渲染框，不管源圖像素_aspect_）。
@@ -260,9 +296,9 @@ fill=\"#{r:02x}{g:02x}{b:02x}\" fill-opacity=\"{a:.3}\"/>"
                     "x=\"{x:.1}\" y=\"{y:.1}\" width=\"{w:.1}\" height=\"{h:.1}\" "
                 );
                 s.push_str("preserveAspectRatio=\"none\" href=\"data:");
-                s.push_str(mime);
+                esc(mime.trim(), &mut s);
                 s.push_str(";base64,");
-                s.push_str(data_b64);
+                esc(data_b64, &mut s);
                 s.push('"');
                 if let Some(a) = alt {
                     s.push_str(" alt=\"");
@@ -290,8 +326,10 @@ fill=\"#{r:02x}{g:02x}{b:02x}\" fill-opacity=\"{a:.3}\"/>"
                     "<line x1=\"{x1:.1}\" y1=\"{y1:.1}\" x2=\"{x2:.1}\" y2=\"{y2:.1}\" \
 stroke=\"#{r:02x}{g:02x}{b:02x}\" stroke-opacity=\"{a:.3}\" stroke-width=\"{width_pt:.2}\""
                 );
-                if let Some(d) = dash {
-                    let _ = write!(s, " stroke-dasharray=\"{d}\"");
+                if let Some(d) = dash.as_deref().filter(|d| is_valid_dasharray(d)) {
+                    s.push_str(" stroke-dasharray=\"");
+                    esc(d, &mut s);
+                    s.push('"');
                 }
                 // 線段座標已由 layout 端做半線內收，這裡只 crisp 繪出。
                 s.push_str(" shape-rendering=\"crispEdges\"/>\n");

@@ -28,6 +28,23 @@ pub type Style = (f32, bool);
 /// `body` 側不記樣式：`emit_text_node` 共用簽名的佔位值（`TextStream` 忽略它）。
 pub const BODY_PLAIN_STYLE: Style = (0.0, false);
 
+/// `<text:s text:c="N"/>` 展開空格數上限（防畸形屬性 OOM）。
+pub const MAX_TEXT_SPACE_REPEAT: usize = 4096;
+
+/// 解析 `<text:s>` 的 `@text:c` 重複空格數（缺省或不可解析為 1，上限 [`MAX_TEXT_SPACE_REPEAT`]）。
+pub fn parse_space_count(e: &quick_xml::events::BytesStart<'_>) -> usize {
+    for attr in e.attributes().flatten() {
+        if attr.key.local_name().as_ref() == b"c" {
+            if let Ok(s) = std::str::from_utf8(&attr.value) {
+                if let Ok(n) = s.parse::<usize>() {
+                    return n.min(MAX_TEXT_SPACE_REPEAT);
+                }
+            }
+        }
+    }
+    1
+}
+
 /// XML 空白字元判定：只認空格、TAB、CR、LF——刻意不用 `char::is_whitespace`
 /// （NBSP U+00A0、類空格 U+2007 等是**正文字元**，語料實測存在，動到即吞字）。
 #[inline]

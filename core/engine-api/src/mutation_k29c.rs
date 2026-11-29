@@ -890,9 +890,7 @@ fn replace_tcpr_reps(
         ));
     }
     let (start, end) = cell.tcpr.unwrap();
-    let gt = old.find('>').unwrap_or(0);
-    let body = old[gt + 1..old.len() - "</w:tcPr>".len()].to_string();
-    let mut body = body;
+    let mut body = element_inner_safe(&old, "</w:tcPr>").to_string();
     if patch.width_pt.is_some() {
         body = remove_named_element(&body, "w:tcW");
     }
@@ -920,13 +918,26 @@ fn replace_tcpr_reps(
     Ok((ByteSpan { start, end }, new_tcpr.into_bytes()))
 }
 
-fn set_vmerge_in_tcpr(tcpr: &str, state: VMergeState) -> String {
-    let body = if tcpr.is_empty() {
-        String::new()
-    } else {
-        let gt = tcpr.find('>').unwrap_or(0);
-        tcpr[gt + 1..tcpr.len() - "</w:tcPr>".len()].to_string()
+fn element_inner_safe<'a>(el: &'a str, close_tag: &str) -> &'a str {
+    let trimmed = el.trim_end();
+    if trimmed.is_empty() || trimmed.ends_with("/>") {
+        return "";
+    }
+    let Some(gt) = el.find('>') else {
+        return "";
     };
+    let Some(end) = el.len().checked_sub(close_tag.len()) else {
+        return "";
+    };
+    if gt < end && el.ends_with(close_tag) {
+        &el[gt + 1..end]
+    } else {
+        ""
+    }
+}
+
+fn set_vmerge_in_tcpr(tcpr: &str, state: VMergeState) -> String {
+    let body = element_inner_safe(tcpr, "</w:tcPr>").to_string();
     let body = remove_named_element(&body, "w:vMerge");
     let add = match state {
         VMergeState::Restart => r#"<w:vMerge w:val="restart"/>"#,
@@ -937,12 +948,7 @@ fn set_vmerge_in_tcpr(tcpr: &str, state: VMergeState) -> String {
 }
 
 fn set_gridspan_in_tcpr(tcpr: &str, span: usize) -> String {
-    let body = if tcpr.is_empty() {
-        String::new()
-    } else {
-        let gt = tcpr.find('>').unwrap_or(0);
-        tcpr[gt + 1..tcpr.len() - "</w:tcPr>".len()].to_string()
-    };
+    let body = element_inner_safe(tcpr, "</w:tcPr>").to_string();
     let body = remove_named_element(&body, "w:gridSpan");
     if span > 1 {
         format!(r#"<w:tcPr>{body}<w:gridSpan w:val="{span}"/></w:tcPr>"#)
@@ -1492,9 +1498,13 @@ impl Engine {
         let mut patches = Vec::new();
         let mut lifecycle = Vec::new();
         let mut touched_parts = Vec::new();
+        let mut prev_parts: Vec<(String, Option<Vec<u8>>)> = Vec::new();
+        let prev_touched = self.touched.clone();
 
         for (name, bytes) in std::mem::take(&mut commit.updates) {
-            let old = self.doc.parts.get(&name).cloned().unwrap_or_default();
+            let prev = self.doc.parts.get(&name).cloned();
+            prev_parts.push((name.clone(), prev.clone()));
+            let old = prev.unwrap_or_default();
             patches.push(XmlReversePatch {
                 part_name: name.clone(),
                 applied_span: ByteSpan {
@@ -1504,16 +1514,22 @@ impl Engine {
                 original_slice: old,
             });
             self.doc.set_part(&name, bytes);
-            self.touched.insert(name.clone(), ());
+            if self.doc.parts.get(&name) == self.part_baselines.get(&name) {
+                self.touched.remove(&name);
+            } else {
+                self.touched.insert(name.clone(), ());
+            }
             touched_parts.push(name);
         }
         for (name, bytes) in std::mem::take(&mut commit.additions) {
+            prev_parts.push((name.clone(), self.doc.parts.get(&name).cloned()));
             self.doc.set_part(&name, bytes);
             self.touched.insert(name.clone(), ());
             lifecycle.push(PartLifecycleInverse::RemoveSynthesizedPart(name.clone()));
             touched_parts.push(name);
         }
         for name in std::mem::take(&mut commit.removals) {
+            prev_parts.push((name.clone(), self.doc.parts.get(&name).cloned()));
             if self.doc.remove_part(&name) {
                 self.touched.remove(&name);
             }
@@ -1523,20 +1539,25 @@ impl Engine {
             self.touched.insert(name.clone(), ());
         }
 
+        if let Err(e) = self.rebuild_derived() {
+            for (name, prev) in prev_parts.into_iter().rev() {
+                match prev {
+                    Some(b) => self.doc.set_part(&name, b),
+                    None => {
+                        self.doc.remove_part(&name);
+                    }
+                }
+            }
+            self.touched = prev_touched;
+            return Err(MutationError::Engine(e.to_string()));
+        }
+
         let reversibility = commit
             .irreversibility
             .clone()
             .unwrap_or(ReversibilityLevel::StrictByteReversible);
 
         if matches!(reversibility, ReversibilityLevel::Irreversible { .. }) {
-            // 誠實紅線：媒體位元組已釋放，依賴它的歷史全部失效。
-            //
-            // R1-a 續（t_ba9bff8f）卡面明文：本態**成對清 `undo_stack`＋`redo_stack`
-            // 語意誠實、保持不動**——該筆刻意不 push `undo_stack`（下方 else 臂才
-            // push），結構上它永遠進不了 redo 棧 ⇒ 不存在「重放本筆時誤清剩餘棧」
-            // 這回事，`replay` 在此既無必要也無意義。勿順手把它「統一」成跟 else
-            // 臂一樣的条件清：那會把「媒體已釋放、歷史全失效」的誠實截斷改成選擇性
-            // 保留，是缺陷不是清理。
             self.undo_stack.clear();
             self.redo_stack.clear();
         } else {
@@ -1552,21 +1573,12 @@ impl Engine {
                 reversibility: reversibility.clone(),
             };
             self.undo_stack.push(entry);
-            // R1-a 續（t_ba9bff8f）：本行曾是**無條件** `redo_stack.clear()`——
-            // K29c 在 `apply_mutation_inner` 開頭就前置分派、`replay` 傳不進來，
-            // 於是 `redo()` 重放任何一筆 K29c 編輯都把整條 redo 棧抹平，多步重做
-            // 對表格／圖片族結構性不可能成功（行為面由呼叫端重放護欄兜住，語意
-            // 卻從未貫穿）。比照主幹 `apply_mutation_inner` 口徑：新操作（replay=
-            // false）照清＝iron rule 1 標準編輯器語義；重放（replay=true）保留
-            // 棧頂之後尚未重放的 entries。回塞鏡像 `R1A_UNTHREADED_BUGGY=1` 令本
-            // 行無條件復辟（考卷燈 4 據此鑑別），正常態零行為變動。
+            self.trim_undo_stack();
             if !replay || r1a_unthreaded_buggy() {
                 self.redo_stack.clear();
             }
         }
 
-        self.rebuild_derived()
-            .map_err(|e| MutationError::Engine(e.to_string()))?;
         while !self.is_settled() {
             self.reflow_step_json();
         }
@@ -2444,8 +2456,7 @@ impl Engine {
         let reps = vec![match first_child(text, table_start, "tblPr") {
             Some((s, e)) => {
                 let old = &text[s..e];
-                let gt = old.find('>').unwrap_or(0);
-                let mut body = old[gt + 1..old.len() - "</w:tblPr>".len()].to_string();
+                let mut body = element_inner_safe(old, "</w:tblPr>").to_string();
                 if patch.width_pt.is_some() {
                     body = remove_named_element(&body, "w:tblW");
                 }
@@ -2503,8 +2514,7 @@ impl Engine {
         let reps = vec![match first_child(text, row.0, "trPr") {
             Some((s, e)) => {
                 let old = &text[s..e];
-                let gt = old.find('>').unwrap_or(0);
-                let mut body = old[gt + 1..old.len() - "</w:trPr>".len()].to_string();
+                let mut body = element_inner_safe(old, "</w:trPr>").to_string();
                 if patch.height_pt.is_some() {
                     body = remove_named_element(&body, "w:trHeight");
                 }
@@ -3077,12 +3087,20 @@ fn position_reps(
             let span = (t.start, end);
             let old = &text[span.0..span.1];
             let gt = old.find('>').unwrap_or(0);
-            let open = old[..=gt].to_string();
-            let open = set_attr_in_tag(&open, "relativeFrom", &spec.relative_from);
+            let raw_open = &old[..=gt];
+            let open_norm = if raw_open.trim_end().ends_with("/>") {
+                format!(
+                    "{}>",
+                    raw_open[..raw_open.len() - 1]
+                        .trim_end()
+                        .trim_end_matches('/')
+                )
+            } else {
+                raw_open.to_string()
+            };
+            let open = set_attr_in_tag(&open_norm, "relativeFrom", &spec.relative_from);
             let close = format!("</wp:{local}>");
-            let body_start = gt + 1;
-            let body_end = old.len().saturating_sub(close.len());
-            let mut body = old[body_start..body_end].to_string();
+            let mut body = element_inner_safe(old, &close).to_string();
             if spec.align.is_some() {
                 body = remove_named_element(&body, "wp:posOffset");
             } else {
