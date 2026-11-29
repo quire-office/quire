@@ -1580,6 +1580,17 @@ impl Engine {
     /// 兩邊同尺）：兩條鏈各自獨立——`note_ref` 是單欄位，同一個 run 不會
     /// 同時掛註腳與尾註 ⇒ 兩條支路無競態。
     fn build_note_entries(&mut self) {
+        if self.doc.notes.footnotes.is_empty() && self.doc.notes.endnotes.is_empty() {
+            self.note_anchors.clear();
+            self.note_entries.clear();
+            self.note_of_anchor.clear();
+            self.mark_styles.clear();
+            self.end_note_anchors.clear();
+            self.end_note_entries.clear();
+            self.end_note_of_anchor.clear();
+            self.end_mark_styles.clear();
+            return;
+        }
         let paras_eff: Vec<quire_ooxml::Paragraph> = self.eff_paragraphs().to_vec();
         let def_size = self.params.font_size_pt;
 
@@ -3273,10 +3284,15 @@ impl Engine {
     /// 已編輯過的 part 自動進白名單；其餘 entry 必須零失真。
     pub fn roundtrip_check(&self) -> Result<ZipDiff, EngineError> {
         let saved = self.save_docx()?;
+        self.roundtrip_diff_bytes(&saved)
+    }
+
+    /// 對已產出的 DOCX 位元組執行結構級 roundtrip 對照（避免重複壓縮 ZIP）。
+    pub(crate) fn roundtrip_diff_bytes(&self, saved: &[u8]) -> Result<ZipDiff, EngineError> {
         if self.touched.is_empty() {
-            Ok(diff_untouched(&self.original, &saved)?)
+            Ok(diff_untouched(&self.original, saved)?)
         } else {
-            Ok(diff_zip_structure(&self.original, &saved, &self.touched)?)
+            Ok(diff_zip_structure(&self.original, saved, &self.touched)?)
         }
     }
 
@@ -3389,10 +3405,16 @@ impl Engine {
         Ok(())
     }
 
-    /// 編輯 part 明文（標記白名單）。
+    /// 編輯 part 明文（標記白名單，並清除已失效的位元組 span 復原歷史）。
     pub fn set_part(&mut self, name: &str, bytes: Vec<u8>) {
-        self.touched.insert(name.to_string(), ());
         self.doc.set_part(name, bytes);
+        if self.doc.parts.get(name) == self.part_baselines.get(name) {
+            self.touched.remove(name);
+        } else {
+            self.touched.insert(name.to_string(), ());
+        }
+        self.undo_stack.clear();
+        self.redo_stack.clear();
     }
 
     /// 讀取 part 明文切片（唯讀檢視）。

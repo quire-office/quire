@@ -22,40 +22,60 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: 校驗版本標籤格式（semver）
+        env:
+          TAG_NAME: ${{ github.event.inputs.version || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::無效的版本標籤格式：$TAG_NAME（須符合 semver，例如 v0.1.0 或 v0.1.0-beta.2）"
+            exit 1
+          fi
+
       - name: 安裝 stable + wasm32 target
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
 
-      - name: 安裝 wasm-pack（checksum 校驗：供應鏈加固，sha 實抓於 2026-11-02）
-        run: |
-          set -euo pipefail
-          # wasm-pack v0.13.1 musl tarball——SHA-256 由 PM 本機實抓後寫死；
-          # 下載落檔校驗通過才解壓，任何漂移直接擋發布。
-          WPK_SHA256=c539d91ccab2591a7e975bcf82c82e1911b03335c80aa83d67ad25ed2ad06539
-          WPK_URL=https://github.com/rustwasm/wasm-pack/releases/download/v0.13.1/wasm-pack-v0.13.1-x86_64-unknown-linux-musl.tar.gz
-          curl -sL -o wasm-pack.tar.gz "$WPK_URL"
-          echo "$WPK_SHA256  wasm-pack.tar.gz" | sha256sum -c -
-          tar xzf wasm-pack.tar.gz
-          cp wasm-pack-*/wasm-pack ~/.cargo/bin/
-          wasm-pack --version
+      - name: 安裝 Node.js（對齊 shells/web/package.json 工具鏈）
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
 
-      - name: 建置首包＋協作分塊（與本機同命令）
+      - name: ★ 時鐘護欄自測與掃描
+        run: |
+          node scripts/wasm-clock-scan.mjs --self-test
+          node scripts/wasm-clock-scan.mjs
+
+      - name: ★ 拆包＋分層鐵律
+        run: bash scripts/check-layering.sh
+
+      - name: 安裝相依並建置首包＋協作分塊＋demo（wasm-pack 來自 npm ci，對齊 package.json 0.15.x）
         working-directory: shells/web
         run: |
+          npm ci
+          npx wasm-pack --version
           cargo build -q --release -p quire-web --target wasm32-unknown-unknown
-          wasm-pack build --target web --out-dir pkg --release
-          wasm-pack build ../web-collab --out-dir ../web-collab/pkg --target web --release
+          npm run build:wasm
+          npm run build:collab
+          npm run build:demo
 
       - name: 體積閘門（首包 gzip ≤ 3MB，CI 拆包契約）
         working-directory: shells/web
         run: npm run size
 
+      - name: Node smoke——兩個分塊真實功能驗證
+        run: node scripts/wasm-smoke.mjs
+
       - name: 產物清單（sha256 寫入 release 內文）
         id: digest
         working-directory: shells/web
         run: |
-          sha256sum pkg/quire_web_bg.wasm pkg/quire_web.js ../web-collab/pkg/quire_web_collab_bg.wasm > /tmp/sha256.txt
+          sha256sum \
+            pkg/quire_web_bg.wasm \
+            pkg/quire_web.js \
+            ../web-collab/pkg/quire_web_collab_bg.wasm \
+            ../web-collab/pkg/quire_web_collab.js > /tmp/sha256.txt
           cat /tmp/sha256.txt
 
       - name: 建/更新 release 並掛資產
@@ -67,4 +87,5 @@ jobs:
           files: |
             shells/web/pkg/quire_web_bg.wasm
             shells/web/pkg/quire_web.js
-            shells/web/../web-collab/pkg/quire_web_collab_bg.wasm
+            shells/web-collab/pkg/quire_web_collab_bg.wasm
+            shells/web-collab/pkg/quire_web_collab.js

@@ -62,29 +62,39 @@ async function loadMainChunk() {
 
 // ---- 延遲分塊：協作（CRDT）----
 let collab = null; // { glue, A, B, chunkKb, ms }
-async function enableCollab() {
-  if (collab) return collab;
-  const t0 = performance.now();
-  statusEl.textContent = "協作分塊下載中…";
-  // 動態 import：vite 自動 code-split，主 bundle 不含此模組。
-  const mod = await import("../../web-collab/pkg/quire_web_collab.js");
-  const url = new URL(
-    "../../web-collab/pkg/quire_web_collab_bg.wasm",
-    import.meta.url,
-  );
-  const bytes = new Uint8Array(await (await fetch(url)).arrayBuffer());
-  await mod.default({ module_or_path: bytes });
-  collab = {
-    glue: mod,
-    A: new mod.WasmCollab(1),
-    B: new mod.WasmCollab(2),
-    chunkKb: fmtKB(bytes.byteLength),
-    ms: Math.round(performance.now() - t0),
-  };
-  statusEl.textContent =
-    `協作分塊就緒：${collab.chunkKb}（${collab.ms}ms，含 CRDT——首包沒有這段程式碼）`;
-  document.getElementById("peers").hidden = false;
-  return collab;
+let collabPromise = null;
+function enableCollab() {
+  if (collab) return Promise.resolve(collab);
+  if (collabPromise) return collabPromise;
+  collabPromise = (async () => {
+    const t0 = performance.now();
+    statusEl.textContent = "協作分塊下載中…";
+    // 動態 import：vite 自動 code-split，主 bundle 不含此模組。
+    const mod = await import("../../web-collab/pkg/quire_web_collab.js");
+    const url = new URL(
+      "../../web-collab/pkg/quire_web_collab_bg.wasm",
+      import.meta.url,
+    );
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`協作 wasm 下載失敗 ${res.status}`);
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    await mod.default({ module_or_path: bytes });
+    collab = {
+      glue: mod,
+      A: new mod.WasmCollab(1),
+      B: new mod.WasmCollab(2),
+      chunkKb: fmtKB(bytes.byteLength),
+      ms: Math.round(performance.now() - t0),
+    };
+    statusEl.textContent =
+      `協作分塊就緒：${collab.chunkKb}（${collab.ms}ms，含 CRDT——首包沒有這段程式碼）`;
+    document.getElementById("peers").hidden = false;
+    return collab;
+  })().catch((err) => {
+    collabPromise = null;
+    throw err;
+  });
+  return collabPromise;
 }
 
 // 把分塊回傳的操作落地到主引擎（JS 橋：跨 wasm 邊界只有 JSON）。
@@ -118,16 +128,33 @@ window.__ime = {
 // `WasmOdtView` 不暴露編輯契約（ODT 線無編輯面，D1 解剖報告 §5），不是藏功能。
 const isOdt = (name) => /\.odt$/i.test(name || "");
 
+const MAX_UPLOAD_BYTES = 64 * 1024 * 1024;
+
 document.getElementById("file").addEventListener("change", async (e) => {
-  const file = e.target.files[0];
+  const file = e.target.files && e.target.files[0];
+  if (!file) return;
+  if (file.size > MAX_UPLOAD_BYTES) {
+    statusEl.textContent = `檔案過大（${fmtKB(file.size)}），上限為 64 MB`;
+    return;
+  }
   const buf = new Uint8Array(await file.arrayBuffer());
-  if (isOdt(file.name)) {
-    // 開檔失敗（加密／破損／非 ODT）由 wasm 邊 throw；訊息＝Rust 側 Err 原文。
-    engine = new WasmOdtView(buf);
-    readOnly = true;
-  } else {
-    engine = new WasmEngine(buf);
-    readOnly = false;
+  if (engine) {
+    engine.free();
+    engine = null;
+  }
+  try {
+    if (isOdt(file.name)) {
+      // 開檔失敗（加密／破損／非 ODT）由 wasm 邊 throw；訊息＝Rust 側 Err 原文。
+      engine = new WasmOdtView(buf);
+      readOnly = true;
+    } else {
+      engine = new WasmEngine(buf);
+      readOnly = false;
+    }
+  } catch (err) {
+    engine = null;
+    statusEl.textContent = `開檔失敗：${err}`;
+    return;
   }
   page = 0;
   caret = { para: 0, cp: 0 };
@@ -144,6 +171,10 @@ document.getElementById("collab").onclick = () => {
 // 模擬兩個協作者（A 提交 → 廣播 → B 合併後落地重繪主文件；反向同理）。
 for (const side of ["A", "B"]) {
   document.getElementById(`send${side}`).onclick = async () => {
+    if (readOnly) {
+      statusEl.textContent = "唯讀文件無法套用協作編輯";
+      return;
+    }
     const c = await enableCollab();
     const text = document.getElementById(`input${side}`).value;
     const para = Number(document.getElementById(`para${side}`).value) || 0;
@@ -236,9 +267,8 @@ imeEl.addEventListener("compositionupdate", (e) => {
   compEl.textContent = e.data || "";
 });
 imeEl.addEventListener("compositionend", (e) => {
-  compEl.style.display = "none";
-  composing = false;
   commitText(e.data || "");
+  resetAnchor();
 });
 // U4N 回塞鎖（卡 t_d900332c，比照 k21/g1 口徑的 JS 版）：瀏覽器端本無 `process`
 // ——正常瀏覽器此式恆假，零行為擾動；回塞態由探針經 addInitScript 注入
@@ -320,17 +350,25 @@ imeEl.addEventListener("beforeinput", (e) => {
       break;
     case "deleteContentForward":
       e.preventDefault();
-      if (caret.cp < cps(engine.paragraph_text(caret.para) || "")) {
-        caret = { para: caret.para, cp: caret.cp + 1 };
-        placeAnchor();
-      }
+      deleteForward();
       break;
     default:
       e.preventDefault(); // 其餘一律不讓 contenteditable 自行改動
   }
 });
 
+function deleteForward() {
+  if (!engine || readOnly) return;
+  const text = engine.paragraph_text(caret.para) || "";
+  const chars = Array.from(text);
+  if (caret.cp >= chars.length) return;
+  const next = chars.slice(0, caret.cp).concat(chars.slice(caret.cp + 1)).join("");
+  engine.replace_paragraph_text(caret.para, next);
+  render();
+}
+
 function backspace() {
+  if (!engine || readOnly) return;
   const text = engine.paragraph_text(caret.para) || "";
   if (caret.cp === 0) {
     // 段首再退：合併到前段尾（骨架：只移 caret，實作段落合併屬後續卡）。
@@ -367,7 +405,7 @@ canvas.addEventListener("mousedown", (e) => {
 
 // 方向鍵：由 caret 契約自行推進（focus 在隱形錨點上，不靠原生選取）。
 imeEl.addEventListener("keydown", (e) => {
-  if (!engine) return;
+  if (!engine || readOnly || composing || e.isComposing) return;
   const text = engine.paragraph_text(caret.para) || "";
   const total = cps(text);
   const move = (d) => {
@@ -420,6 +458,7 @@ function render() {
   // 零成本；一旦 shell 開了 set_sync_budget(Some(n))（長檔打字保 8ms 輸入延遲），
   // 未定案尾段就在瀏覽器空檔（requestIdleCallback）逐步補排，補完重繪當前頁。
   if (!engine.is_settled()) scheduleIdleReflow();
+  page = Math.min(page, Math.max(0, engine.page_count() - 1));
   const dl = JSON.parse(engine.page_display_list_json(page));
   // 逐頁跟隨實際頁面幾何（sectPr）：縮放、畫布尺寸都以 dl.width_pt/height_pt 為準。
   scale = DISPLAY_W_PX / (dl.width_pt || 595);

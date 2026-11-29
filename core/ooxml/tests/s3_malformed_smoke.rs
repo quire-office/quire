@@ -95,9 +95,10 @@ fn zip_bundle_open_never_panics_on_mutations() {
     install_silencer();
     for (i, base) in corpus_files().into_iter().enumerate() {
         mutate_and_feed(0x51ED + i as u64, &base, 80, &|v| {
-            let _ = catch_unwind(move || {
+            let r = catch_unwind(move || {
                 let _r = ZipBundle::open(&v);
             });
+            assert!(r.is_ok(), "ZipBundle::open 突變語料#{i} 觸發 panic");
         });
     }
 }
@@ -107,9 +108,10 @@ fn ooxml_parse_never_panics_on_mutations() {
     install_silencer();
     for (i, base) in corpus_files().into_iter().enumerate() {
         mutate_and_feed(0xBEEF + i as u64, &base, 40, &|v| {
-            let _ = catch_unwind(move || {
+            let r = catch_unwind(move || {
                 let _r = ooxml_parse(&v);
             });
+            assert!(r.is_ok(), "ooxml_parse 突變語料#{i} 觸發 panic");
         });
     }
 }
@@ -205,19 +207,15 @@ fn png_poison(kind: u8) -> Vec<u8> {
 #[test]
 fn png_poison_never_panics() {
     install_silencer();
-    // 注意：本測試跑在【加固前】代碼上，poison 0/_（爆量像素）會在
-    // `vec![0u8; w*h*4]` 處 OOM（非 panic）——S2 的 checked 上限落地後才安全。
-    // 因此爆量案例僅在 debug_assertions（S2 落地後 CI 常態跑的組）啟用，
-    // 且 S2 落地前以 `--ignored` 手工跑；先驗證「截斷／謊言型」不 panic。
-    {
-        let v = png_poison(1);
+    for kind in 0..3u8 {
+        let v = png_poison(kind);
         let r = catch_unwind(move || {
             let _ = duotone_png_bytes(&v, 0x000000, 0xFFFFFF);
         });
-        assert!(r.is_ok(), "PNG 毒檔 kind=1 觸發 panic");
+        assert!(r.is_ok(), "PNG 毒檔 kind={kind} 觸發 panic");
     }
     // 突變型（小基座，不會觸發爆量配置）：斷定所有變體只回 Option
-    let mut base: Vec<u8> = Vec::new();
+    let mut base: Vec<u8> = b"\x89PNG\r\n\x1a\n".to_vec();
     let chunk = |tag: &[u8; 4], body: &[u8], out: &mut Vec<u8>| {
         out.extend_from_slice(&(body.len() as u32).to_be_bytes());
         out.extend_from_slice(tag);

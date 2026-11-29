@@ -418,6 +418,9 @@ impl TableStyleBook {
 // 表格結構抽取（read_body_tables）
 // ---------------------------------------------------------------------------
 
+/// 單一表格最大欄數上限（防 `number-columns-repeated`／`number-columns-spanned` 膨脹 OOM）。
+const MAX_TABLE_COLS: usize = 1024;
+
 /// 走查 content.xml 抽取正文流二維表格模型。
 pub fn read_body_tables(
     content_xml: &[u8],
@@ -522,7 +525,8 @@ pub fn read_body_tables(
                                     w_pt: None,
                                     raw: None,
                                 });
-                        for _ in 0..repeat {
+                        let remaining = MAX_TABLE_COLS.saturating_sub(ctx.table.grid.len());
+                        for _ in 0..repeat.min(remaining) {
                             ctx.table.grid.push(col_def.clone());
                         }
                     }
@@ -561,7 +565,7 @@ pub fn read_body_tables(
                                 } else if key == b"table:number-columns-spanned" {
                                     if let Ok(s) = std::str::from_utf8(&attr.value) {
                                         if let Ok(n) = s.parse::<u16>() {
-                                            col_span = n.max(1);
+                                            col_span = n.clamp(1, MAX_TABLE_COLS as u16);
                                         }
                                     }
                                 } else if key == b"table:number-rows-spanned" {
@@ -584,16 +588,21 @@ pub fn read_body_tables(
                             c_props.grid_span = col_span;
                             if row_span > 1 {
                                 c_props.v_merge = Some(OdfCellMerge::Restart);
-                                while ctx.active_v_spans.len() <= ctx.col_cursor {
-                                    ctx.active_v_spans.push((0, 1));
+                                if ctx.col_cursor < MAX_TABLE_COLS {
+                                    while ctx.active_v_spans.len() <= ctx.col_cursor {
+                                        ctx.active_v_spans.push((0, 1));
+                                    }
+                                    ctx.active_v_spans[ctx.col_cursor] = (row_span - 1, col_span);
                                 }
-                                ctx.active_v_spans[ctx.col_cursor] = (row_span - 1, col_span);
                             }
                             ctx.cur_cell = Some(OdfTableCell {
                                 props: c_props,
                                 para_range: (para_idx, para_idx),
                             });
-                            ctx.col_cursor += col_span as usize;
+                            ctx.col_cursor = ctx
+                                .col_cursor
+                                .saturating_add(col_span as usize)
+                                .min(MAX_TABLE_COLS);
                         }
                     }
                 }
@@ -635,7 +644,8 @@ pub fn read_body_tables(
                                     w_pt: None,
                                     raw: None,
                                 });
-                        for _ in 0..repeat {
+                        let remaining = MAX_TABLE_COLS.saturating_sub(ctx.table.grid.len());
+                        for _ in 0..repeat.min(remaining) {
                             ctx.table.grid.push(col_def.clone());
                         }
                     }
@@ -652,7 +662,7 @@ pub fn read_body_tables(
                                 } else if key == b"table:number-columns-spanned" {
                                     if let Ok(s) = std::str::from_utf8(&attr.value) {
                                         if let Ok(n) = s.parse::<u16>() {
-                                            col_span = n.max(1);
+                                            col_span = n.clamp(1, MAX_TABLE_COLS as u16);
                                         }
                                     }
                                 } else if key == b"table:number-rows-spanned" {
@@ -675,16 +685,21 @@ pub fn read_body_tables(
                             c_props.grid_span = col_span;
                             if row_span > 1 {
                                 c_props.v_merge = Some(OdfCellMerge::Restart);
-                                while ctx.active_v_spans.len() <= ctx.col_cursor {
-                                    ctx.active_v_spans.push((0, 1));
+                                if ctx.col_cursor < MAX_TABLE_COLS {
+                                    while ctx.active_v_spans.len() <= ctx.col_cursor {
+                                        ctx.active_v_spans.push((0, 1));
+                                    }
+                                    ctx.active_v_spans[ctx.col_cursor] = (row_span - 1, col_span);
                                 }
-                                ctx.active_v_spans[ctx.col_cursor] = (row_span - 1, col_span);
                             }
                             let cell = OdfTableCell {
                                 props: c_props,
                                 para_range: (para_idx, para_idx),
                             };
-                            ctx.col_cursor += col_span as usize;
+                            ctx.col_cursor = ctx
+                                .col_cursor
+                                .saturating_add(col_span as usize)
+                                .min(MAX_TABLE_COLS);
                             if let Some(r) = ctx.cur_row.as_mut() {
                                 r.cells.push(cell);
                             }
@@ -708,12 +723,15 @@ pub fn read_body_tables(
                                     },
                                     para_range: (para_idx, para_idx),
                                 };
-                                ctx.col_cursor += span as usize;
+                                ctx.col_cursor = ctx
+                                    .col_cursor
+                                    .saturating_add(span as usize)
+                                    .min(MAX_TABLE_COLS);
                                 if let Some(r) = ctx.cur_row.as_mut() {
                                     r.cells.push(cell);
                                 }
                             } else {
-                                ctx.col_cursor += 1;
+                                ctx.col_cursor = ctx.col_cursor.saturating_add(1).min(MAX_TABLE_COLS);
                             }
                         }
                     }
@@ -757,8 +775,11 @@ pub fn read_body_tables(
                     if let Some(mut ctx) = table_stack.pop() {
                         if ctx.table.grid.is_empty() {
                             if let Some(r0) = ctx.table.rows.first() {
-                                for c in &r0.cells {
+                                'fill_grid: for c in &r0.cells {
                                     for _ in 0..c.props.grid_span {
+                                        if ctx.table.grid.len() >= MAX_TABLE_COLS {
+                                            break 'fill_grid;
+                                        }
                                         ctx.table.grid.push(OdfGridCol {
                                             w_pt: None,
                                             raw: None,
