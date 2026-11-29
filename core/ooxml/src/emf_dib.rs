@@ -367,6 +367,59 @@ impl RecordLayout {
 /// 16bpp 位元遮罩（R/G/B）。
 type Masks = (u32, u32, u32);
 
+/// 遮罩預校驗結果：逐通道 `(遮罩, 右移位數, 位元數)`。
+///
+/// 第二意見審查 LOW-2：非連續遮罩的拒絕判定原本落在**每像素**的展開函式裡，
+/// 於是畸形 16/32bpp `BI_BITFIELDS` 檔（宣告尺寸上限 `MAX_PIXELS`＝16M 像素）
+/// 會先配置最高 64 MiB 的 `rgba` 緩衝，才在 `(0,0)` 像素失敗回 `None`；合法檔
+/// 亦在每像素重算三次 `trailing_zeros`／`count_ones`。本結構把校驗與換算提到
+/// 像素迴圈與緩衝配置**之前**：非法遮罩立即早退（零配置），合法檔逐像素只做
+/// 表查。語意與 [`expand16_masked`] 逐位元組等價（既有 565／前綴遮罩兩盞考卷
+/// 為證）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct MaskPlan([(u32, u32, u32); 3]);
+
+impl MaskPlan {
+    /// 由 `(rm, gm, bm)` 構造；任一遮罩非連續位元 ⇒ `None`（老實拒絕）。
+    /// 口徑與 [`expand16_masked`] 的通道濾子完全同式：`m == 0` → `(0, 0, 0)`
+    /// （該通道恆黑）；連續段 → `(m, trailing_zeros, count_ones)`。
+    fn new((rm, gm, bm): Masks) -> Option<Self> {
+        let one = |m: u32| -> Option<(u32, u32, u32)> {
+            if m == 0 {
+                return Some((0, 0, 0));
+            }
+            let shift = m.trailing_zeros();
+            let shifted = m >> shift;
+            if (shifted & shifted.wrapping_add(1)) != 0 {
+                return None; // 非連續位元（如 0b101）
+            }
+            Some((m, shift, shifted.count_ones()))
+        };
+        Some(MaskPlan([one(rm)?, one(gm)?, one(bm)?]))
+    }
+
+    /// 依預計算遮罩展開一像素到 8 位元/通道（5bit→×255/31、6bit→×255/63、
+    /// 8bit→原值、>8bit→取高位）。算術邊界：`bits == 0`（該通道遮罩為 0）恆黑
+    /// 並**先於除法返回**（否則 `(1 << 0) − 1 == 0` 會整數除零 panic）；
+    /// `bits >= 8` 走 `raw >> (bits − 8)`（`bits == 32` 取 `raw >> 24`）；
+    /// `bits < 8` 時 `raw ≤ 2^bits − 1 ≤ 127`，`raw × 255` 不溢出且除數
+    /// `(1 << bits) − 1 ≥ 1`。
+    fn expand(&self, v: u32) -> (u8, u8, u8) {
+        let f = |(mask, shift, bits): (u32, u32, u32)| -> u8 {
+            if bits == 0 {
+                return 0; // 遮罩 0 ⇒ 該通道恆黑（舊 expand16_masked 的 m==0 口徑）
+            }
+            let raw = (v & mask) >> shift;
+            if bits >= 8 {
+                (raw >> (bits - 8)) as u8
+            } else {
+                ((raw * 255) / ((1u32 << bits) - 1)) as u8
+            }
+        };
+        (f(self.0[0]), f(self.0[1]), f(self.0[2]))
+    }
+}
+
 /// 解 `BI_RGB`／`BI_BITFIELDS` 的 16/24/32bpp DIB → top-down RGBA8。
 /// 其他（調色板、RLE、BI_PNG/BI_JPEG、1/4/8bpp）⇒ `None`（老實退化）。
 fn decode_dib(body: &[u8], layout: &RecordLayout) -> Option<DibPixels> {
@@ -389,43 +442,57 @@ fn decode_dib(body: &[u8], layout: &RecordLayout) -> Option<DibPixels> {
     }
     let top_down = h < 0;
     let height = h.unsigned_abs();
-    let masks = match comp {
-        BI_RGB => None,
+    // `masks` 直接以 [`MaskPlan`] 形態構造（第二意見審查 LOW-2）：遮罩連續性校驗
+    // 提到像素迴圈與 `rgba` 配置之前，非法遮罩零配置早退。
+    let (masks, prefix) = match comp {
+        BI_RGB => (None, 0usize),
         BI_BITFIELDS => {
-            // 遮罩位置兩式皆有實例：`biSize>40` 時在 BIH 內（BITMAPINFO 延伸，
-            // cbBmi=52）；`biSize==40` 時在像素區開頭 12B（DIB 載體慣例）。
-            if bi_size >= 52 && layout.cb_bmi >= 52 {
-                Some((
-                    u32::from_le_bytes(bmi[40..44].try_into().ok()?),
-                    u32::from_le_bytes(bmi[44..48].try_into().ok()?),
-                    u32::from_le_bytes(bmi[48..52].try_into().ok()?),
-                ))
+            // BI_BITFIELDS 僅定義於 16bpp 與 32bpp；24bpp 一律拒絕。
+            if !matches!(bit_count, 16 | 32) {
+                return None;
+            }
+            // 遮罩位置兩式皆有實例：`biSize>=52 && cbBmi>=52` 時在 BIH 內（BITMAPINFO 延伸）；
+            // 否則在像素區開頭 12B（DIB 載體慣例），此時 prefix=12 避免把遮罩當像素解。
+            // 語料實據（2026-11-29 逐記錄掃描 corpus/corpus-doc/corpus-odt 共 505 檔
+            // 24 筆 EMF）：全部 `biSize==40`、`comp==BI_RGB`（16/24/32bpp 皆無
+            // BI_BITFIELDS 實例）⇒ 本分支的遮罩位置口徑無語料反例，維持現規則
+            // （第二意見審查 LOW-3 的 `biSize==40 ∧ cbBmi==52` 式改讀法**不實施**：
+            // 無實據不動投機路徑，改動只會把未驗證分支換成另一種未驗證）。
+            let (raw, prefix) = if bi_size >= 52 && layout.cb_bmi >= 52 {
+                (
+                    (
+                        u32::from_le_bytes(bmi[40..44].try_into().ok()?),
+                        u32::from_le_bytes(bmi[44..48].try_into().ok()?),
+                        u32::from_le_bytes(bmi[48..52].try_into().ok()?),
+                    ),
+                    0usize,
+                )
             } else {
                 let b = body.get(layout.bits..layout.bits + 12)?;
-                Some((
-                    u32::from_le_bytes(b[0..4].try_into().ok()?),
-                    u32::from_le_bytes(b[4..8].try_into().ok()?),
-                    u32::from_le_bytes(b[8..12].try_into().ok()?),
-                ))
-            }
+                (
+                    (
+                        u32::from_le_bytes(b[0..4].try_into().ok()?),
+                        u32::from_le_bytes(b[4..8].try_into().ok()?),
+                        u32::from_le_bytes(b[8..12].try_into().ok()?),
+                    ),
+                    // 遮罩在像素區開頭 ⇒ prefix=12，避免把遮罩當像素解。
+                    12usize,
+                )
+            };
+            (Some(MaskPlan::new(raw)?), prefix)
         }
         // BI_PNG(69)/BI_JPEG(70)/RLE 系：不支援（P5-diag §5 記錄為後續卡）。
         _ => return None,
     };
     let bpp_bytes = bit_count / 8;
     let stride = (w * bit_count).div_ceil(32) * 4;
-    // BI_BITFIELDS 且遮罩走像素區前綴時，cbBits 含那 12 位元組。
-    let prefix = if comp == BI_BITFIELDS && bi_size < 52 {
-        12
-    } else {
-        0
-    };
     let need = stride.checked_mul(height as usize)?;
+    let total_need = prefix.checked_add(need)?;
     let avail = body.len().saturating_sub(layout.bits);
-    if avail < prefix + need || layout.cb_bits < prefix + need {
+    if avail < total_need || layout.cb_bits < total_need {
         return None;
     }
-    let base = body.get(layout.bits + prefix..layout.bits + prefix + need)?;
+    let base = body.get(layout.bits + prefix..layout.bits + total_need)?;
     let mut rgba = vec![0u8; w * height as usize * 4];
     for y in 0..height as usize {
         // `biHeight>0`＝bottom-up（DIB 預設）；負高＝top-down。
@@ -438,13 +505,21 @@ fn decode_dib(body: &[u8], layout: &RecordLayout) -> Option<DibPixels> {
                 16 => {
                     let v = u16::from_le_bytes(row[src..src + 2].try_into().ok()?) as u32;
                     match masks {
-                        Some(m) => expand16_masked(v, m),
+                        // 遮罩已在 `MaskPlan::new` 完成連續性校驗 ⇒ 此處無失敗路徑。
+                        Some(m) => m.expand(v),
                         None => expand1555(v),
                     }
                 }
-                // 24/32bpp：BGR(A)。32bpp 的第四位元組在 Windows DIB 是未定義
-                // 保留（實務常為 0）⇒ 一律按不透明處理，不能照抄 alpha，
-                // 否則整張圖變全透明。
+                // 32bpp：BI_BITFIELDS 依遮罩展開；BI_RGB 採 BGR(X)，第四位元組在 Windows DIB
+                // 是未定義保留（實務常為 0）⇒ 一律按不透明處理，不能照抄 alpha。
+                32 => match masks {
+                    Some(m) => {
+                        let v = u32::from_le_bytes(row[src..src + 4].try_into().ok()?);
+                        m.expand(v)
+                    }
+                    None => (row[src + 2], row[src + 1], row[src]),
+                },
+                // 24bpp BI_RGB：BGR（BI_BITFIELDS 已於上方擋下）。
                 _ => (row[src + 2], row[src + 1], row[src]),
             };
             let d = dst_y + x * 4;
@@ -477,23 +552,31 @@ fn expand1555(v: u32) -> (u8, u8, u8) {
     )
 }
 
-/// `BI_BITFIELDS`：依遮罩取位、按遮罩位元數標到 8 位元（5bit→×255/31、
-/// 6bit→×255/63、8bit→原值）。X 位元（遮罩外高位）自然丟棄。
-fn expand16_masked(v: u32, (rm, gm, bm): Masks) -> (u8, u8, u8) {
-    let f = |m: u32| -> u8 {
+/// **修前參考實作（test-only oracle）**：`BI_BITFIELDS` 逐像素現算遮罩連續性＋
+/// 取位標到 8 位元。第二意見審查 LOW-2 把校驗提到像素迴圈前（[`MaskPlan`]）後，
+/// 本函式不再被生產路徑呼叫，保留作 [`MaskPlan`] 的**差分對照**：考卷
+/// `mask_plan_equivalent_to_legacy_expand` 對遮罩×像素值的交叉矩陣逐點斷言兩者
+/// 輸出全等（含拒絕態），確保重構語意逐位元組不變。
+#[cfg(test)]
+fn expand16_masked(v: u32, (rm, gm, bm): Masks) -> Option<(u8, u8, u8)> {
+    let f = |m: u32| -> Option<u8> {
         if m == 0 {
-            return 0;
+            return Some(0);
         }
         let shift = m.trailing_zeros();
-        let bits = (m >> shift).count_ones();
+        let shifted = m >> shift;
+        if (shifted & shifted.wrapping_add(1)) != 0 {
+            return None;
+        }
+        let bits = shifted.count_ones();
         let raw = (v & m) >> shift;
         if bits >= 8 {
-            raw.min(255) as u8
+            Some((raw >> (bits - 8)) as u8)
         } else {
-            ((raw * 255) / ((1u32 << bits) - 1)) as u8
+            Some(((raw * 255) / ((1u32 << bits) - 1)) as u8)
         }
     };
-    (f(rm), f(gm), f(bm))
+    Some((f(rm)?, f(gm)?, f(bm)?))
 }
 
 #[cfg(test)]
@@ -986,6 +1069,105 @@ mod tests {
             Err(EmfReject::VectorPaint),
             "n779834 的 EMF **有** DIB（282×125 24bpp 灰階）但含 16 組路徑填色記錄 \
              ⇒ 必由閘 1 否決（卡面『無 DIB』的前提與實測不符，此鎖記錄真實理由）"
+        );
+    }
+
+    // ─────────── MASK-PLAN（第二意見審查 LOW-2 重構）等價性與早退 ───────────
+
+    /// 差分等價鎖：[`MaskPlan`]（預校驗＋表查）與 [`expand16_masked`]（逐像素現算）
+    /// 在「遮罩組合 × 像素值」交叉矩陣上必須**逐點全等**（含拒絕態回 `None`）。
+    /// 這是 LOW-2 重構的正確性保鑣：重構動的是每像素的算術路徑，語意不得變。
+    #[test]
+    fn mask_plan_equivalent_to_legacy_expand() {
+        let mask_sets: Vec<Masks> = vec![
+            // 經典 565 / 555 / 8888 / 10-10-10-2 / 單通道 / 全零 / 全一
+            (0x00_00_F8, 0x00_E0_00, 0xF8_00_00),
+            (0x00_1F, 0x03_E0, 0x7C_00),
+            (0x00_00_FF, 0x00_FF_00, 0xFF_00_00),
+            (0xFF_00_00, 0x00_FF_00, 0x00_00_FF),
+            (0x00_00_03, 0x00_0C_00, 0x03_00_00), // 2bit 通道（放大小數舍入路徑）
+            (0x00_00_07, 0x00_38_00, 0x01_C0_00), // 3bit 通道
+            (0, 0, 0),
+            (0xFF_FF_FF_FF, 0xFF_FF_FF_FF, 0xFF_FF_FF_FF),
+            (0xFFFF, 0xFFFF_0000, 0),
+            // 非連續遮罩（拒絕態）
+            (0b101, 0x00_E0_00, 0xF8_00_00),
+            (0x00_03_03, 0, 0),
+            (0x8000_0001, 0, 0),
+            // 高位對齊（shift>0）與跨邊界
+            (0x00_00_F0, 0x00_0F_00, 0x0F_00_00),
+            (0x00_00_00_F0, 0x00_00_0F_00, 0x00_0F_00_00),
+            // 跨通道重疊／全寬遮罩（舊實作不擋重疊，只驗連續性 ⇒ 差分必同態）
+            (0x00_00_FF, 0x00_00_FF, 0x00_00_FF),
+            (0xFFFF_0000, 0x0000_FFFF, 0xFFFF_FFFF),
+            (0x00_00_01, 0x00_00_02, 0x00_00_04), // 各 1bit（最大放大倍率路徑）
+            // 非連續但單一遮罩病態（最高位元＋最低位元）
+            (0x8000_0000, 0b101, 0b1001_0001),
+        ];
+        let values: Vec<u32> = vec![
+            0,
+            1,
+            0b11111,
+            31,
+            63,
+            64,
+            255,
+            0xFFFF,
+            0x0000_FFFF,
+            0xFFFF_FFFF,
+            0x8000_0000,
+            0x1234_5678,
+            0xDE_AD_BE_EF,
+            0x00_FF_7B_1E,
+            0x00_00_FF_00, // 恰落在常見 G 通道遮罩上的值
+            0x00_01_00_00, // 進位邊界（遮罩外 1bit）
+            0xF0_0F_00_F0, // 高 nibble 交錯
+        ];
+        let mut checked = 0usize;
+        let mut rejected = 0usize;
+        for &m in &mask_sets {
+            let plan = MaskPlan::new(m);
+            for &v in &values {
+                let legacy = expand16_masked(v, m);
+                checked += 1;
+                match (&plan, legacy) {
+                    (None, None) => rejected += 1,
+                    (Some(p), Some(exp)) => assert_eq!(
+                        p.expand(v),
+                        exp,
+                        "MaskPlan 與舊實作輸出必須全等：masks={m:?} v={v:#x}"
+                    ),
+                    (None, Some(_)) | (Some(_), None) => panic!(
+                        "拒絕態必須一致：masks={m:?} v={v:#x} plan={plan:?} legacy={legacy:?}"
+                    ),
+                }
+            }
+        }
+        // 門檻由矩陣大小推導（不拍腦袋）：每組遮罩都要掃完全部像素值。
+        let want = mask_sets.len() * values.len();
+        assert_eq!(checked, want, "交叉矩陣必須完整掃完");
+        assert!(checked >= 300, "取樣量必須足以覆蓋各遮罩形態：{checked}");
+        assert!(
+            rejected > 0,
+            "交叉矩陣必須包含拒絕態取樣（實得 {rejected}）"
+        );
+    }
+
+    /// 除零邊界鎖：任一通道遮罩為 0（`bits == 0`）時 `MaskPlan::expand` 必須回
+    /// 該通道 0 **且不整數除零**（`(1 << 0) − 1 == 0` 若未被前置擋下即 panic）。
+    #[test]
+    fn mask_plan_zero_mask_channel_does_not_divide_by_zero() {
+        // R 通道遮罩 0、G/B 合法；像素值取滿值確保走進除法分支。
+        let p = MaskPlan::new((0, 0x07_E0, 0xF8_00)).expect("合法遮罩必須成 plan");
+        let (r, g, b) = p.expand(0xFFFF_FFFF);
+        assert_eq!(r, 0, "遮罩 0 的通道恆黑");
+        assert!(g > 0 && b > 0, "其餘通道照常展開：g={g} b={b}");
+        // 三通道全 0（舊 `expand16_masked` 回 (0,0,0)）——同點不得 panic。
+        let p0 = MaskPlan::new((0, 0, 0)).expect("全零遮罩為合法 plan（舊態回黑）");
+        assert_eq!(p0.expand(0xAB_CD_EF_01), (0, 0, 0));
+        assert_eq!(
+            p0.expand(0xAB_CD_EF_01),
+            expand16_masked(0xAB_CD_EF_01, (0, 0, 0)).expect("舊實作成")
         );
     }
 }

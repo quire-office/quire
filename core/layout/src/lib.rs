@@ -393,10 +393,8 @@ impl Default for LayoutParams {
     }
 }
 
-/// 行方向旗標（復用 DrawItem::Text.flags 高 4 位，向後相容零架構侵入）。
-pub const FLAG_DIR_VERT270: u8 = 16;
-pub const FLAG_DIR_VERT: u8 = 32;
-pub const FLAG_DIR_EAVERT: u8 = 64;
+/// 行方向旗標（單一真值源在 `quire_render_trait`，此處公開重匯出以維持既有公開 API）。
+pub use quire_render_trait::{FLAG_DIR_EAVERT, FLAG_DIR_VERT, FLAG_DIR_VERT270};
 
 /// 行方向與排版流向模型（對齊 ECMA-376 ST_TextVerticalType 與 pymupdf dir 向量）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1209,6 +1207,7 @@ fn shift_breaks(old: &str, new: &str, brs: &[usize]) -> Vec<usize> {
     let mut out: Vec<usize> = brs
         .iter()
         .map(|&b| {
+            let b = b.min(o.len());
             if b <= lo {
                 // 改區前（含恰在插入點）：斷點緊貼其前文字 → 原樣。
                 b
@@ -1471,11 +1470,8 @@ fn pack_run(
                 && st.page_used.max(st.cur_used) >= cap as u32
                 && (st.cur_used > 0 || !st.cur_tables.is_empty() || !st.cur_images.is_empty()));
         let cap_hard = cap_only || hard || hard_after;
-        // 本流項所屬 section 的分欄模型（L1-columns）：None＝單欄——下面
-        // col_break_now 恆 false，本函數其餘路徑與舊版逐位元組全等（零擾動閘門）。
-        let cols = col_layout(&spec.geo);
         // 跨 section 邊界且非 continuous：邊界強制換頁（S1-1 既有語義），
-        // 欄位換不掉它；其餘容量溢出在有多餘欄時先換欄。
+        // 欄位換不掉它；其餘容量溢出在有多餘欄且跨欄佔用未滿頁時先換欄。
         let section_force_page = st
             .cur_spec
             .is_some_and(|prev| prev.id != spec.id && !spec.geo.continuous);
@@ -1484,6 +1480,7 @@ fn pack_run(
             && !hard_after
             && !page_break_before
             && !section_force_page
+            && st.page_used < cap as u32
             && (st.cur_col as usize + 1) < cols.map_or(0, |c| c.n);
         let start_new = match st.cur_spec {
             // section 邊界：非 continuous 一律換頁（同尺寸也換）；continuous
@@ -1908,6 +1905,32 @@ fn attach_floating_images(
             FlowItem::Image { .. } => {}
         }
     }
+    // G1（落點 B）：當存在 CellRow 錨點時，單次掃描建立 (slot, row) -> 頁序索引
+    // （優先記首個 starts_row 切片頁，次記首見切片頁），避免每個錨點重掃全頁×全表×全列兩次。
+    let has_cell_row = images
+        .iter()
+        .any(|i| matches!(i.anchor.map(|a| a.y_frame), Some(OriginFrame::CellRow(_))));
+    let mut cell_row_pages: std::collections::HashMap<(usize, usize), (usize, bool)> =
+        std::collections::HashMap::new();
+    if has_cell_row {
+        for (pi, pg) in pages.iter().enumerate() {
+            for tp in &pg.tables {
+                for rf in &tp.frag.rows {
+                    let key = (tp.slot, rf.row_index);
+                    match cell_row_pages.entry(key) {
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            e.insert((pi, rf.starts_row));
+                        }
+                        std::collections::hash_map::Entry::Occupied(mut e) => {
+                            if !e.get().1 && rf.starts_row {
+                                e.insert((pi, true));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     for im in images.iter().filter(|i| i.anchor.is_some()) {
         let Some(a) = im.anchor else {
             continue;
@@ -1930,29 +1953,7 @@ fn attach_floating_images(
             _ => None,
         };
         if let Some(ch) = cell_host {
-            let slot_idx = ch.slot as usize;
-            let row_idx = ch.row as usize;
-            let row_page = pages
-                .iter()
-                .position(|pg| {
-                    pg.tables.iter().any(|tp| {
-                        tp.slot == slot_idx
-                            && tp
-                                .frag
-                                .rows
-                                .iter()
-                                .any(|rf| rf.row_index == row_idx && rf.starts_row)
-                    })
-                })
-                .or_else(|| {
-                    pages.iter().position(|pg| {
-                        pg.tables.iter().any(|tp| {
-                            tp.slot == slot_idx
-                                && tp.frag.rows.iter().any(|rf| rf.row_index == row_idx)
-                        })
-                    })
-                });
-            if let Some(rp) = row_page {
+            if let Some(&(rp, _)) = cell_row_pages.get(&(ch.slot as usize, ch.row as usize)) {
                 page = rp;
             }
         }
@@ -2829,8 +2830,9 @@ impl LayoutEngine {
             .starts
             .partition_point(|s| *s <= (fi, 0, 0))
             .saturating_sub(1);
+        let anchor_start = self.starts[a];
         let mut st = PackState {
-            cursor: self.starts[a],
+            cursor: anchor_start,
             cur: Vec::new(),
             cur_bands: Vec::new(),
             cur_tables: Vec::new(),
@@ -2843,13 +2845,16 @@ impl LayoutEngine {
             cur_spec: None,
             // 重排頁從掃描首項重蓋 section（S1-1 頁首項蓋章）。
             page_spec: None,
-            page_start: self.starts[a],
+            page_start: anchor_start,
         };
-        let mut out = self.pages[..a].to_vec();
-        let mut out_starts = self.starts[..a].to_vec();
+        let old_len = self.pages.len();
+        let mut out = std::mem::take(&mut self.pages);
+        let mut tail_pages = out.split_off(a);
+        let mut out_starts = std::mem::take(&mut self.starts);
+        let tail_starts = out_starts.split_off(a);
         // 收斂候選：a+1 頁起的舊頁起頭（a 頁含髒項，永不收斂）。
         let mut reuse = ReuseTail {
-            starts: self.starts[a + 1..].to_vec(),
+            starts: tail_starts[1..].to_vec(),
             base_page: a + 1,
             dirty: fi,
             head: 0,
@@ -2859,7 +2864,6 @@ impl LayoutEngine {
             .iter()
             .map(|c| c.as_ref().expect("髒段已重斷"))
             .collect();
-        let old_len = self.pages.len();
         let outcome = pack_run(
             &self.flow,
             &refs,
@@ -2883,12 +2887,12 @@ impl LayoutEngine {
                 // 掃描在舊頁起頭 k 對齊：舊版面自 k 頁往後就是本次必產結果
                 // （論證見 PackOutcome::Converged），接上並重新編號即可。
                 let k = (a + 1 + reuse.head).min(old_len);
-                for pg in self.pages[k..].iter() {
-                    let mut pg = pg.clone();
+                let tail_off = k.saturating_sub(a);
+                for mut pg in tail_pages.drain(tail_off..) {
                     pg.index = out.len();
                     out.push(pg);
                 }
-                out_starts.extend_from_slice(&self.starts[k..]);
+                out_starts.extend_from_slice(&tail_starts[tail_off..]);
                 None
             }
             PackOutcome::BudgetStopped => {
@@ -2932,14 +2936,16 @@ impl LayoutEngine {
         let Some((mut st, committed)) = self.pending.take() else {
             return (Vec::new(), true);
         };
-        let mut out = self.pages[..committed].to_vec();
-        let mut out_starts = self.starts[..committed].to_vec();
+        let old_len = self.pages.len();
+        let mut out = std::mem::take(&mut self.pages);
+        out.truncate(committed);
+        let mut out_starts = std::mem::take(&mut self.starts);
+        out_starts.truncate(committed);
         let refs: Vec<&ParagraphLayout> = self
             .cache
             .iter()
             .map(|c| c.as_ref().expect("髒段已在同步路徑重斷"))
             .collect();
-        let old_len = self.pages.len();
         // 無舊尾段可收斂（軟分頁已把暫缺尾頁摘除），直接續排到收斂點不存在
         // 為止：要嘛排完（Exhausted），要嘛預算再停一檔（BudgetStopped）。
         let outcome = pack_run(
@@ -3043,9 +3049,10 @@ impl LayoutEngine {
                 let x = self.caret_x_in_line_sized(&line.text, cp.saturating_sub(seen_cp), size);
                 // y 走行網格帶索引（表格插進網格後 li ≠ 帶；缺欄位退回 li）。
                 let band = page.line_bands.get(li).copied().unwrap_or(li as u32) as f32;
+                let col_x = self.col_x_offset(line.para_index, line.col);
                 let rect = CaretRect {
                     page: page.index,
-                    x_pt: page.margin_left_pt + x,
+                    x_pt: page.margin_left_pt + col_x + x,
                     y_pt: page.margin_top_pt + band * line_h,
                     height_pt: size,
                 };
@@ -3119,20 +3126,94 @@ impl LayoutEngine {
         // 「跨度起自基線帶」判制（逐位元組舊態）⇒ u4m 燈 1／2／3 必紅（用戶
         // 實錄形態：基線以上 ascent 區點擊成批改判上一行／上一段）。
         let u4m_buggy = std::env::var_os("U4M_LINEBOX_BUGGY").is_some();
+        // 多欄反查欄位歸屬（第二意見審查 HIGH-2 修正）：**逐行**依「該行自身所屬
+        // section」判欄，不用全頁單一 target_col。舊實作取「本頁第一條 col>0 的行」
+        // 的欄幾何算出一個頁級 target_col，再拿它濾全頁每一行 ⇒ 同頁混排「單欄
+        // section（col==0，文字橫跨全版心）」與「continuous 多欄 section」時，單欄
+        // 段落右半側被整批濾掉（點擊死區，或誤落到下方多欄的第 1 欄），並破壞
+        // `caret_at(caret_rect(pos)) == pos` 互逆契約；同頁兩個不同欄數的
+        // continuous section 亦會全部誤套首節欄寬。
+        // 現制：單欄 section 的行一律不濾（其盒面就是全版心寬，rel_x 恆在內）；
+        // 多欄 section 的行只認**自己所屬 section** 的欄起點。退化驗證：純單欄頁
+        // ⇒ 每行都不濾＝與舊 `target_col=None` 等價（既有零擾動守門不受影響）；
+        // 純單一多欄節頁 ⇒ 全頁同一把尺＝與舊制等價。僅混排頁行為改變（消死區）。
+        let rel_x = x_pt - p.margin_left_pt;
+        // 「本頁哪些 section 真的展開了多欄」＝該節在本頁存在至少一條 col>0 的行。
+        // 這是零死區前提（U4f 死區教訓／命中面只增不減）：文字還沒溢出到第二欄的
+        // 多欄檔（短文雙欄）其行全為 col==0，此時**不做欄過濾**＝與修前頁級制
+        // （該態 target_col=None）逐位元組等價，右半側空白點擊仍歸首欄該行。
+        let mut multi_col_secs: Vec<u32> = Vec::new();
+        for l in &p.lines {
+            if l.col > 0 {
+                let id = effective_section(&self.params, &self.sections, l.para_index).id;
+                if !multi_col_secs.contains(&id) {
+                    multi_col_secs.push(id);
+                }
+            }
+        }
+        // 修前鏡像回塞鎖（比照 U4F/U4M 口徑）：`U5M_MIXCOL_PAGEWIDE_BUGGY=1` ⇒
+        // 整支退回「全頁單一 target_col」判制（取本頁第一條 col>0 的行的欄幾何，
+        // 拿它濾全頁每一行）⇒ 混排頁單欄段右半側錯判如實復現（考卷燈 1／燈 2 必紅，
+        // 鑑別力證據）。正常態該鎖零成本（只在鎖開啟時多掃一次列）。
+        let pagewide_buggy = std::env::var_os("U5M_MIXCOL_PAGEWIDE_BUGGY").is_some();
+        let pagewide_tc: Option<u8> = pagewide_buggy.then_some(()).and_then(|()| {
+            p.lines
+                .iter()
+                .find(|l| l.col > 0)
+                .and_then(|l| {
+                    col_layout(&effective_section(&self.params, &self.sections, l.para_index).geo)
+                })
+                .map(|cl| (0..cl.n).rev().find(|&c| rel_x >= cl.col_x[c]).unwrap_or(0) as u8)
+        });
+        // 依 section id 快取欄幾何（同節多行共用一把尺；`effective_section` 回傳
+        // Copy 的 SectionSpec，id 相同 ⇒ geo 相同，快取安全）。
+        let mut col_cache: Option<(u32, Option<ColLayout>)> = None;
+        let mut line_in_target_col = |i: usize| -> bool {
+            if let Some(tc) = pagewide_tc {
+                // 修前鏡像臂：不問該行所屬 section，一律比對頁級 target_col。
+                return p.lines.get(i).is_some_and(|l| l.col == tc);
+            }
+            let Some(l) = p.lines.get(i) else {
+                return false; // 無行資料可判 ⇒ 跳過（不在反查臆造命中）
+            };
+            let sec = effective_section(&self.params, &self.sections, l.para_index);
+            if !multi_col_secs.contains(&sec.id) {
+                return true; // 該節本頁未展開多欄（或單欄節）⇒ 不濾欄（零死區前提）
+            }
+            if col_cache.is_none_or(|(id, _)| id != sec.id) {
+                col_cache = Some((sec.id, col_layout(&sec.geo)));
+            }
+            match col_cache.and_then(|(_, c)| c) {
+                None => true, // 單欄節：全寬盒面，不濾欄
+                Some(cl) => {
+                    let tc = (0..cl.n).rev().find(|&c| rel_x >= cl.col_x[c]).unwrap_or(0) as u8;
+                    l.col == tc
+                }
+            }
+        };
         let li: Option<usize> = if p.line_bands.is_empty() {
             Some(band as usize) // 舊快照無 line_bands：退回陣標（與 caret_rect 同策）
         } else if buggy_exact {
-            p.line_bands.iter().position(|&b| b == band)
+            p.line_bands
+                .iter()
+                .enumerate()
+                .position(|(i, &b)| b == band && line_in_target_col(i))
         } else if u4m_buggy {
             // U4m 回塞態＝U4f 修後的「跨度起自基線帶」判制（修本卡前的逐位元組
             // 舊態）⇒ u4m 燈 1／2／3 必紅（基線以上 ascent 區成批改判上一行）。
+            // 邊界紀律：以 `line_bands.len().min(lines.len())` 為界（第二意見審查
+            // 附帶項——舊寫法直接 `p.lines[i]` 在兩陣列長度不一致時會越界 panic）。
+            let n_bm = p.line_bands.len().min(p.lines.len());
             let mut hit: Option<usize> = None;
-            for (i, &b) in p.line_bands.iter().enumerate() {
-                if b > band {
+            for i in 0..n_bm {
+                if !line_in_target_col(i) {
+                    continue;
+                }
+                if p.line_bands[i] > band {
                     break;
                 }
                 let span = self.grid.bands_of(p.lines[i].para_index);
-                if band < b.saturating_add(span) {
+                if band < p.line_bands[i].saturating_add(span) {
                     hit = Some(i);
                     break;
                 }
@@ -3180,8 +3261,9 @@ impl LayoutEngine {
             //      佔用區間夾住，正文反查絕不吞表格帶（吞了就搶走 T4AA 格內腿的點擊）。
             //   4. 粗帶尺零擾動臂（u4f 燈 4）比的是 `pages()` 而非 `caret_at`，本制
             //      不觸碰分頁幾何 ⇒ 零擾動守門不受影響。
-            // 多欄頁兩欄同行可同帶：按陣列序取**首條**命中（與修前 `position()` 的
-            // 首條命中同調＝取左欄）；同欄內行框頂嚴格單調 ⇒ 中介帶不重疊，命中唯一。
+            // 經欄位過濾（`line_in_target_col`，逐行依自身所屬 section 判欄）後，
+            // 按陣列序取**首條**命中（與修前 `position()` 的首條命中同調）；同欄內
+            // 行框頂嚴格單調 ⇒ 中介帶不重疊，命中唯一。
             let bd = bandf;
             let n = p.line_bands.len().min(p.lines.len());
             // 本頁被表格切片／流內圖片佔用的帶區間 [起, 迄)（正文中介帶的柵欄）。
@@ -3251,6 +3333,9 @@ impl LayoutEngine {
             };
             let mut hit: Option<usize> = None;
             for i in 0..n {
+                if !line_in_target_col(i) {
+                    continue;
+                }
                 let b = p.line_bands[i] as f32;
                 let span = self.grid.bands_of(p.lines[i].para_index) as f32;
                 let (my_top, _) = ink_edges(i);
@@ -3295,7 +3380,8 @@ impl LayoutEngine {
                 } else {
                     self.grid.size_of(line.para_index, self.params.font_size_pt)
                 };
-                let rel = (x_pt - p.margin_left_pt).max(0.0);
+                let col_x = self.col_x_offset(line.para_index, line.col);
+                let rel = (x_pt - p.margin_left_pt - col_x).max(0.0);
                 let cp_in_line = self.caret_cp_in_line_sized(&line.text, rel, size);
                 // 段落內偏移 = 該段在目標行之前所有行的碼點數之和（跨頁續排亦正確：
                 // 行帶著 para_index，線性掃過全部頁面對應段落行）。
@@ -3558,6 +3644,19 @@ impl LayoutEngine {
         x
     }
 
+    /// 計算某段落在指定欄 `col` 的水平起點偏移（自版心左緣起，pt）。
+    /// 單欄（`col == 0` 或 `col_layout` 為 `None`）恆回 0.0，既有單欄路徑零變化。
+    fn col_x_offset(&self, para: usize, col: u8) -> f32 {
+        if col == 0 {
+            return 0.0;
+        }
+        let sec = effective_section(&self.params, &self.sections, para);
+        match col_layout(&sec.geo) {
+            Some(cl) if (col as usize) < cl.n => cl.col_x[col as usize],
+            _ => 0.0,
+        }
+    }
+
     /// 行內 x → caret cp（與 [`Self::caret_x_in_line_sized`] 互逆：取最接近
     /// rel 的 cluster 邊界；字級尺來源同正向腿，正逆同尺）。
     fn caret_cp_in_line_sized(&self, line_text: &str, rel: f32, size_pt: f32) -> usize {
@@ -3565,17 +3664,27 @@ impl LayoutEngine {
         let mut x = 0.0f32;
         let mut best_cp = 0usize;
         let mut best_err = f32::INFINITY;
+        let mut prev_byte = 0usize;
+        let mut cp = 0usize;
         for c in &clusters {
+            let start = c.start as usize;
+            if start >= prev_byte {
+                cp += line_text[prev_byte..start].chars().count();
+            } else {
+                cp = line_text[..start].chars().count();
+            }
+            prev_byte = start;
             let err = (x - rel).abs();
             if err < best_err {
                 best_err = err;
-                best_cp = line_text[..c.start as usize].chars().count();
+                best_cp = cp;
             }
             x += c.w;
         }
         let err_end = (x - rel).abs();
         if err_end < best_err {
-            best_cp = line_text.chars().count();
+            cp += line_text[prev_byte..].chars().count();
+            best_cp = cp;
         }
         best_cp
     }

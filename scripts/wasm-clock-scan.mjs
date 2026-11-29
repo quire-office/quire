@@ -43,14 +43,70 @@ const CALL_RE =
 const GUARD_NATIVE_RE = /#\[cfg\(\s*not\(\s*target_arch\s*=\s*"wasm32"\s*\)\s*\)\s*\]/;
 const GUARD_TEST_RE = /#\[cfg\(\s*test\s*\)\s*\]/;
 
-// ---- 註解遮罩：把註解字元替換成空格（保留行號與欄位數），字串內容保留 ----
-// 簡化假設：Rust 原始字串 r"..." 與字串內未成對括弧不影響本掃描（只找固定模式）。
+function isIdentChar(ch) {
+  return ch !== undefined && /[A-Za-z0-9_]/.test(ch);
+}
+
+// 嘗試辨識 Rust 字元字面（'a'、'"'、'{'、'}'、'\''、'\x7d'、'\u{7d}'），
+// 避開生命週期標註（'a、'static）。命中回傳結束索引（含右單引號），否則 -1。
+function matchCharLiteral(line, j) {
+  if (line[j] !== "'") return -1;
+  if (j + 2 < line.length && line[j + 1] === "\\") {
+    if (line[j + 2] === "u" && line[j + 3] === "{") {
+      let k = j + 4;
+      while (k < line.length && /[0-9a-fA-F_]/.test(line[k])) k++;
+      if (line[k] === "}" && line[k + 1] === "'") return k + 1;
+      return -1;
+    }
+    if (line[j + 2] === "x") {
+      if (
+        j + 5 < line.length &&
+        /[0-9a-fA-F]/.test(line[j + 3]) &&
+        /[0-9a-fA-F]/.test(line[j + 4]) &&
+        line[j + 5] === "'"
+      ) {
+        return j + 5;
+      }
+      return -1;
+    }
+    if (j + 3 < line.length && line[j + 3] === "'") return j + 3;
+    return -1;
+  }
+  if (j + 2 < line.length && line[j + 1] !== "'" && line[j + 2] === "'") {
+    return j + 2;
+  }
+  return -1;
+}
+
+// 嘗試辨識 Rust 原始字串起頭（r"..."、r#"..."#、br#"..."#、cr#"..."#）。
+// 命中回傳 { hashes, contentStart }，否則 null。
+function matchRawStringStart(line, j) {
+  if (line[j] !== "r") return null;
+  const prev = line[j - 1];
+  if (isIdentChar(prev)) {
+    // 僅放行 b/c 前綴（br"..." / cr"..."）且其前不再是識別字字元。
+    if ((prev === "b" || prev === "c") && !isIdentChar(line[j - 2])) {
+      // valid prefix
+    } else {
+      return null;
+    }
+  }
+  let k = j + 1;
+  while (k < line.length && line[k] === "#") k++;
+  if (line[k] === '"') {
+    return { hashes: k - (j + 1), contentStart: k + 1 };
+  }
+  return null;
+}
+
+// ---- 註解與字面括弧遮罩：註解、字元字面及字串內 `{`/`}` 替換成空格（保留行號與欄位數） ----
 function maskComments(src) {
   const out = src.split("\n").map((l) => l.split(""));
   let inBlock = 0; // /* */ 深度（Rust 區塊註解可巢狀）
+  let inStr = false; // 一般字串 "..."（Rust 支援跨行）
+  let inRawHashes = -1; // >= 0 表示位於 r#*"..."#* 原始字串內
   for (let i = 0; i < out.length; i++) {
     const line = out[i];
-    let inStr = false; // 簡化：單行字串態
     let j = 0;
     while (j < line.length) {
       const two = line[j] + (line[j + 1] ?? "");
@@ -71,10 +127,38 @@ function maskComments(src) {
         j += 1;
         continue;
       }
+      if (inRawHashes >= 0) {
+        if (line[j] === '"') {
+          let matched = true;
+          for (let h = 0; h < inRawHashes; h++) {
+            if (line[j + 1 + h] !== "#") {
+              matched = false;
+              break;
+            }
+          }
+          if (matched) {
+            j += 1 + inRawHashes;
+            inRawHashes = -1;
+            continue;
+          }
+        }
+        if (line[j] === "{" || line[j] === "}") line[j] = " ";
+        j += 1;
+        continue;
+      }
       if (inStr) {
-        if (line[j] === "\\") j += 2;
-        else {
-          if (line[j] === '"') inStr = false;
+        if (line[j] === "\\") {
+          if (j + 1 < line.length) {
+            if (line[j + 1] === "{" || line[j + 1] === "}") line[j + 1] = " ";
+            j += 2;
+          } else {
+            j += 1;
+          }
+        } else if (line[j] === '"') {
+          inStr = false;
+          j += 1;
+        } else {
+          if (line[j] === "{" || line[j] === "}") line[j] = " ";
           j += 1;
         }
         continue;
@@ -83,15 +167,27 @@ function maskComments(src) {
         for (let k = j; k < line.length; k++) line[k] = " ";
         break;
       }
-      if (line[j] === '"') {
-        inStr = true;
-        j += 1;
-        continue;
-      }
-      if (line[j] === "/" && line[j + 1] === "*") {
+      if (two === "/*") {
         inBlock = 1;
         line[j] = line[j + 1] = " ";
         j += 2;
+        continue;
+      }
+      const rawStart = matchRawStringStart(line, j);
+      if (rawStart) {
+        inRawHashes = rawStart.hashes;
+        j = rawStart.contentStart;
+        continue;
+      }
+      const charEnd = matchCharLiteral(line, j);
+      if (charEnd >= 0) {
+        for (let k = j; k <= charEnd; k++) line[k] = " ";
+        j = charEnd + 1;
+        continue;
+      }
+      if (line[j] === '"') {
+        inStr = true;
+        j += 1;
         continue;
       }
       j += 1;
@@ -235,6 +331,24 @@ function selfTest() {
       name: "護欄區域後的裸呼叫必紅（邊界不外溢）",
       src:
         '#[cfg(not(target_arch = "wasm32"))]\nfn g() {}\nfn f() {\n    let _t = Instant::now();\n}\n',
+      want: 1,
+    },
+    {
+      name: "字串內未成對右括號不提早結束護欄",
+      src:
+        '#[cfg(not(target_arch = "wasm32"))]\nfn f() {\n    let _s = "unbalanced } brace";\n    let _t = std::time::Instant::now();\n}\n',
+      want: 0,
+    },
+    {
+      name: "字串內未成對左括號不外溢護欄邊界",
+      src:
+        '#[cfg(not(target_arch = "wasm32"))]\nfn f() {\n    let _s = "unbalanced { brace";\n    let _t = std::time::Instant::now();\n}\nfn g() {\n    let _bad = Instant::now();\n}\n',
+      want: 1,
+    },
+    {
+      name: "字元字面（'\"' / '{' / '}'）不破壞護欄與註解邊界",
+      src:
+        '#[cfg(not(target_arch = "wasm32"))]\nfn f() {\n    let _q = \'"\'; // Instant::now() in comment\n    let _l = \'{\';\n    let _r = \'}\';\n    let _t = std::time::Instant::now();\n}\nfn g() {\n    let _bad = Instant::now();\n}\n',
       want: 1,
     },
   ];

@@ -1518,12 +1518,17 @@ pub fn layout_table(
         line_h,
         line_ref: lref,
         // t_c2bbcb38：留存建槽輸入（打字落地時重播同一條排版管線的資料來源）。
-        src: Some(Box::new(TableSrc {
-            input: input.clone(),
-            avail_w,
-            m: *m,
-            depth,
-        })),
+        // 僅頂層表（depth == 0）保留快照：巢狀表重播由外層快照遞迴重建，不逐層深拷貝。
+        src: if depth == 0 {
+            Some(Box::new(TableSrc {
+                input: input.clone(),
+                avail_w,
+                m: *m,
+                depth,
+            }))
+        } else {
+            None
+        },
     };
     compute_row_heights(&mut tl, input);
     tl.rebuild_base();
@@ -1537,6 +1542,55 @@ pub fn layout_table(
 ///   格內容在渲染時被忽略——實測 LO 不顯現 continue 段落，串接顯示是錯的）；
 ///   頂邊清空；末參加格 block_tail=true 並承接 head 底框。
 fn assign_merge_blocks(rows: &mut [RowGeom]) {
+    struct ActiveMerge {
+        block: usize,
+        head_row: usize,
+        head_cell: usize,
+        col_span: usize,
+        last_row: usize,
+        cont_cells: Vec<(usize, usize)>,
+    }
+
+    // continue 格內容在渲染時被忽略（ECMA-376）：不需串接參加格段落；
+    // head 保留自身 block 序列，content_bands 維持 pass1 值。
+    let finalize = |rows: &mut [RowGeom], m: ActiveMerge| {
+        let head = m.head_row;
+        let last = m.last_row;
+        let block = m.block;
+        // block 底邊交給末格（末格無明確底邊時繼承 head 底邊）；head 自身底邊清空（內部橫線不畫）。
+        let bottom = {
+            let hg = &mut rows[head].cells[m.head_cell];
+            hg.merge = Some((block, true));
+            hg.block_head_row = head;
+            hg.block_end_row = last;
+            hg.block_tail = last == head;
+            let bottom = hg.edges[EDGE_BOTTOM].clone();
+            if last > head {
+                hg.edges[EDGE_BOTTOM] = None;
+            }
+            bottom
+        };
+        if let Some(&(_, last_cell)) = m.cont_cells.last() {
+            let tg = &mut rows[last].cells[last_cell];
+            if tg.edges[EDGE_BOTTOM].is_none() {
+                tg.edges[EDGE_BOTTOM] = bottom;
+            }
+        }
+        for (rr, ci) in m.cont_cells {
+            let g = &mut rows[rr].cells[ci];
+            g.merge = Some((block, false));
+            g.block_head_row = head;
+            g.block_end_row = last;
+            g.block_tail = rr == last;
+            g.blocks.clear();
+            g.content_bands = g.pad_top_bands.saturating_add(g.pad_bottom_bands).max(1);
+            g.edges[EDGE_TOP] = None; // block 內部橫線
+            if rr != last {
+                g.edges[EDGE_BOTTOM] = None;
+            }
+        }
+    };
+
     let n_rows = rows.len();
     let max_col = rows
         .iter()
@@ -1544,83 +1598,58 @@ fn assign_merge_blocks(rows: &mut [RowGeom]) {
         .max()
         .map(|m| m + 1)
         .unwrap_or(0);
+    let mut active: Vec<Option<ActiveMerge>> = (0..max_col).map(|_| None).collect();
     let mut next_block = 0usize;
-    for c in 0..max_col {
-        let mut r = 0usize;
-        while r < n_rows {
-            let head_span = rows[r]
-                .cells
-                .iter()
-                .find(|g| g.col == c && matches!(g.merge, Some((_, true))))
-                .map(|g| g.col_span);
-            let Some(head_span) = head_span else {
-                r += 1;
-                continue;
-            };
-            let head = r;
-            let mut last = r;
-            while last + 1 < n_rows {
-                let cont = rows[last + 1]
-                    .cells
-                    .iter()
-                    .find(|g| g.col == c && g.col_span == head_span);
-                if matches!(cont.map(|g| g.merge), Some(Some((_, false)))) {
-                    last += 1;
-                } else {
-                    break;
-                }
-            }
-            let block = next_block;
-            next_block += 1;
 
-            // continue 格內容在渲染時被忽略（ECMA-376）：不需串接參加格段落；
-            // head 保留自身 block 序列，content_bands 維持 pass1 值。
-            {
-                let hg = rows[head]
-                    .cells
-                    .iter_mut()
-                    .find(|g| g.col == c && g.col_span == head_span)
-                    .expect("head 存在");
-                hg.merge = Some((block, true));
-                hg.block_head_row = head;
-                hg.block_end_row = last;
-                hg.block_tail = last == head;
-                // block 底邊交給末格（末格無明確底邊時繼承 head 底邊）；head 自身底邊清空（內部橫線不畫）。
-                let bottom = hg.edges[EDGE_BOTTOM].clone();
-                if last > head {
-                    hg.edges[EDGE_BOTTOM] = None;
-                    if let Some(tg) = rows[last]
-                        .cells
-                        .iter_mut()
-                        .find(|g| g.col == c && g.col_span == head_span)
-                    {
-                        if tg.edges[EDGE_BOTTOM].is_none() {
-                            tg.edges[EDGE_BOTTOM] = bottom;
+    for r in 0..n_rows {
+        let n_cells = rows[r].cells.len();
+        for ci in 0..n_cells {
+            let (c, col_span, merge) = {
+                let g = &rows[r].cells[ci];
+                (g.col, g.col_span, g.merge)
+            };
+            if let Some(done) = active[c].take_if(|m| m.last_row + 1 < r) {
+                finalize(rows, done);
+            }
+            match merge {
+                Some((_, true)) => {
+                    if active[c].as_ref().is_some_and(|m| m.head_row == r) {
+                        continue;
+                    }
+                    if let Some(done) = active[c].take() {
+                        finalize(rows, done);
+                    }
+                    let block = next_block;
+                    next_block += 1;
+                    active[c] = Some(ActiveMerge {
+                        block,
+                        head_row: r,
+                        head_cell: ci,
+                        col_span,
+                        last_row: r,
+                        cont_cells: Vec::new(),
+                    });
+                }
+                Some((_, false)) => {
+                    if let Some(m) = active[c].as_mut() {
+                        if m.last_row + 1 == r && m.col_span == col_span {
+                            m.last_row = r;
+                            m.cont_cells.push((r, ci));
                         }
                     }
                 }
-            }
-            for (k, row) in rows[head + 1..=last].iter_mut().enumerate() {
-                if let Some(g) = row
-                    .cells
-                    .iter_mut()
-                    .find(|g| g.col == c && g.col_span == head_span)
-                {
-                    let rr = head + 1 + k;
-                    g.merge = Some((block, false));
-                    g.block_head_row = head;
-                    g.block_end_row = last;
-                    g.block_tail = rr == last;
-                    g.blocks.clear();
-                    g.content_bands = g.pad_top_bands.saturating_add(g.pad_bottom_bands).max(1);
-                    g.edges[EDGE_TOP] = None; // block 內部橫線
-                    if rr != last {
-                        g.edges[EDGE_BOTTOM] = None;
+                None => {
+                    if let Some(done) =
+                        active[c].take_if(|m| m.last_row + 1 == r && m.col_span == col_span)
+                    {
+                        finalize(rows, done);
                     }
                 }
             }
-            r = last + 1;
         }
+    }
+    for done in active.into_iter().flatten() {
+        finalize(rows, done);
     }
 }
 

@@ -28,12 +28,43 @@
 mod doc_inputs;
 mod tables;
 
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use serde::Serialize;
 
 use doc_inputs::DocInputs;
+
+const MAX_INPUT_FILE_BYTES: u64 = 256 * 1024 * 1024;
+
+fn read_file_bounded(path: &Path) -> std::io::Result<Vec<u8>> {
+    let file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if meta.len() > MAX_INPUT_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "檔案超過上限（{} bytes > {} bytes）",
+                meta.len(),
+                MAX_INPUT_FILE_BYTES
+            ),
+        ));
+    }
+    let cap = usize::try_from(meta.len())
+        .unwrap_or(0)
+        .min(16 * 1024 * 1024);
+    let mut buf = Vec::with_capacity(cap);
+    let mut limited = file.take(MAX_INPUT_FILE_BYTES + 1);
+    limited.read_to_end(&mut buf)?;
+    if u64::try_from(buf.len()).unwrap_or(u64::MAX) > MAX_INPUT_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("檔案超過上限（> {MAX_INPUT_FILE_BYTES} bytes）"),
+        ));
+    }
+    Ok(buf)
+}
 
 /// 一行的觀測記錄（卡片規定的欄位；收集不到的填 null／"unknown"）。
 #[derive(Debug, Serialize)]
@@ -233,7 +264,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     }
-    let bytes = match std::fs::read(path) {
+    let bytes = match read_file_bounded(Path::new(path)) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("讀檔失敗 {path}: {e}");

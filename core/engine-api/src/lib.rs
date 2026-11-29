@@ -620,7 +620,7 @@ impl Engine {
             tables,
             notes,
         };
-        let d = Self::derive(&parts, &proj, paper, None, &mut prof)?;
+        let d = Self::derive(&parts, proj, paper, None, &mut prof)?;
         let engine = Self {
             doc: OoxmlDoc {
                 paragraphs: d.paragraphs,
@@ -684,7 +684,7 @@ impl Engine {
     /// 呼叫端沿用原基線，不重算）。
     fn derive(
         parts: &BTreeMap<String, Vec<u8>>,
-        proj: &quire_ooxml::DocProjection,
+        proj: quire_ooxml::DocProjection,
         paper: Option<&PaperSpec>,
         prev: Option<&RebuildKeep<'_>>,
         prof: &mut R1bProf,
@@ -1310,9 +1310,9 @@ impl Engine {
             _ => layout,
         };
         Ok(Derived {
-            paragraphs: proj.paragraphs.clone(),
-            tables: proj.tables.clone(),
-            notes: proj.notes.clone(),
+            paragraphs: proj.paragraphs,
+            tables: proj.tables,
+            notes: proj.notes,
             layout,
             params,
             paras_eff,
@@ -3682,6 +3682,14 @@ impl Engine {
             .unwrap_or_else(|_| "{\"settled\":true,\"events\":[]}".to_string())
     }
 
+    /// 同步推進版面直到定案（內部用：直接步進 `layout.reflow_step()`，免去
+    /// `reflow_step_json()` 逐次格式化與序列化卻被丟棄的 JSON 配置）。
+    pub(crate) fn settle_layout(&mut self) {
+        while !self.layout.is_settled() {
+            let _ = self.layout.reflow_step();
+        }
+    }
+
     // ---------------- 無損存檔 / round-trip 驗證 ----------------
 
     /// 存檔：未觸碰 part 逐位元組沿用（見 quire-ooxml 文件）。
@@ -3757,7 +3765,7 @@ impl Engine {
         //    頁首頁尾／圖片池／圖表口徑）。
         let d = Self::derive(
             &self.doc.parts,
-            &proj,
+            proj,
             self.paper_override.as_ref(),
             Some(&keep),
             &mut prof,

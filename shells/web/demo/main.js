@@ -142,6 +142,7 @@ document.getElementById("file").addEventListener("change", async (e) => {
     engine.free();
     engine = null;
   }
+  imageCache.clear();
   try {
     if (isOdt(file.name)) {
       // 開檔失敗（加密／破損／非 ODT）由 wasm 邊 throw；訊息＝Rust 側 Err 原文。
@@ -442,6 +443,64 @@ function scheduleIdleReflow() {
   });
 }
 
+const ALLOWED_IMAGE_MIMES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/gif",
+  "image/webp",
+]);
+const MAX_IMAGE_CACHE_ENTRIES = 128;
+const imageCache = new Map(); // dataUri -> HTMLImageElement
+// 第二意見審查 MEDIUM：單頁圖片數 > MAX_IMAGE_CACHE_ENTRIES 時，FIFO 淘汰会把
+// 「本頁正在画的圖」踢出快取 → 該圖 onload 又觸發全量 render() → 未命中再建
+// 新 Image 又踢掉別人 → 無限重繪迴圈（分頁卡死＋記憶體抖動）。三道槓桿：
+//   1. 命中即 touch（delete+set 轉 MRU）⇒ 本頁反覆取用的圖永遠排在隊尾，
+//      淘汰落在「已翻走的頁」的圖上，正常瀏覽不再誤殺當前頁圖片。
+//   2. onload 守衛：只有「仍是該 dataUri 目前快取者」的 Image 載入完成才重繪
+//      ⇒ 已被淘汰／已被換檔的殭屍 Image 不再發起 render()（斷死迴圈的根）。
+//   3. 多圖同時載入以單一根 requestAnimationFrame 合併 ⇒ 一幀最多重繪一次。
+let imageRenderPending = false;
+function scheduleRenderOnImageLoad() {
+  if (imageRenderPending) return;
+  imageRenderPending = true;
+  requestAnimationFrame(() => {
+    imageRenderPending = false;
+    if (engine) render();
+  });
+}
+
+function getCachedImage(mime, dataB64) {
+  const normMime = typeof mime === "string" ? mime.trim().toLowerCase() : "";
+  if (!ALLOWED_IMAGE_MIMES.has(normMime) || !dataB64 || typeof dataB64 !== "string") {
+    return null;
+  }
+  const dataUri = `data:${normMime};base64,${dataB64}`;
+  const cached = imageCache.get(dataUri);
+  if (cached) {
+    imageCache.delete(dataUri); // MRU：命中即搬到隊尾
+    imageCache.set(dataUri, cached);
+    return cached;
+  }
+  if (imageCache.size >= MAX_IMAGE_CACHE_ENTRIES) {
+    imageCache.delete(imageCache.keys().next().value);
+  }
+  const img = new Image();
+  img.onload = () => {
+    img.onload = null;
+    // 守衛：載入完成時若自己已不是該 dataUri 的快取者（被淘汰／已換檔），
+    // 這次載入對畫面沒有任何意義，不得再觸發 render()。
+    if (imageCache.get(dataUri) !== img) return;
+    scheduleRenderOnImageLoad();
+  };
+  img.onerror = () => {
+    img.onload = null;
+    img.onerror = null;
+  };
+  img.src = dataUri;
+  imageCache.set(dataUri, img);
+  return img;
+}
+
 // 將 0xAARRGGBB 無號 32 位元色值換算為 Canvas2D 的 rgba() 字串。
 function argbToCss(argb = 0xff000000) {
   const u = argb >>> 0;
@@ -493,6 +552,26 @@ function render() {
       ctx.lineTo(ln.x2 * scale, ln.y2 * scale);
       ctx.stroke();
       ctx.restore();
+      continue;
+    }
+    if (item.Image) {
+      const im = item.Image;
+      const img = getCachedImage(im.mime, im.data_b64);
+      const x = im.x * scale;
+      const y = im.y * scale;
+      const w = im.w * scale;
+      const h = im.h * scale;
+      if (img && img.complete && img.naturalWidth > 0) {
+        ctx.drawImage(img, x, y, w, h);
+      } else {
+        ctx.save();
+        ctx.fillStyle = "#f0f0f0";
+        ctx.fillRect(x, y, w, h);
+        ctx.strokeStyle = "#cccccc";
+        ctx.lineWidth = Math.max(0.5, 0.5 * scale);
+        ctx.strokeRect(x, y, w, h);
+        ctx.restore();
+      }
       continue;
     }
     if (!item.Text) continue;

@@ -26,10 +26,3 @@ console_error_panic_hook = { workspace = true }
 # Engine::paper_json 同路線）。serde_json 本已由 quire-engine 鏈入產物，本行
 # 不引入新程式碼，只把依賴寫實（cargo tree 分層禁列不含 serde_json）。
 serde_json = { workspace = true }
-
-[dev-dependencies]
-# 考卷（tests/odf_d2_wasm_view.rs）需要：直接吃 quire-odf 做「殼層透傳零改動」
-# 反查＋基準檔 JSON 對照。dev-deps 不進 wasm 產物、不進 `cargo tree -e normal`
-# ——分層/體積閘門不受影響（先例：core/engine-api 的 flate2 dev-dep）。
-quire-odf = { workspace = true }
-serde_json = { workspace = true }

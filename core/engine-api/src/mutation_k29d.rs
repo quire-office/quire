@@ -202,9 +202,7 @@ impl Engine {
         if !replay || r1a_unthreaded_buggy() {
             self.redo_stack.clear();
         }
-        while !self.is_settled() {
-            self.reflow_step_json();
-        }
+        self.settle_layout();
         Ok(MutationOutcome {
             events: Vec::new(),
             touched_parts,
@@ -704,16 +702,15 @@ impl Engine {
         out.replace_range(sp.start..sp.start, &new_para);
 
         // 分節型別記於「新節的收束件」（插入後其後第一個 sectPr；ECMA：w:type
-        // 描述該節起點方式）。插入後偏移已變，重新定位兩輪（先拆後插）。
+        // 描述該節起點方式）。
         let after = sp.start + new_para.len();
-        for _ in 0..2 {
-            let Some((bs, be)) = all_sectprs(&out)
-                .into_iter()
-                .find(|(s, _)| *s >= after)
-                .or_else(|| all_sectprs(&out).last().copied())
-            else {
-                break;
-            };
+        let after_sects = all_sectprs(&out);
+        if let Some((bs, be)) = after_sects
+            .iter()
+            .copied()
+            .find(|(s, _)| *s >= after)
+            .or_else(|| after_sects.last().copied())
+        {
             let mut sect = out[bs..be].to_string();
             strip_element_all(&mut sect, "w:type");
             let type_xml = format!(r#"<w:type w:val="{}"/>"#, start_kind_oxml(kind));
