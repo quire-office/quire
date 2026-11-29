@@ -90,7 +90,7 @@ pub fn extract_body_from_bytes(
                     let cur = p_stack.last_mut().expect("段落堆疊非空");
                     match qname.as_ref() {
                         b"text:s" | b"s" => {
-                            let count = parse_space_count(&e);
+                            let count = ws::parse_space_count(&e);
                             cur.push_explicit(&" ".repeat(count));
                         }
                         b"text:tab" | b"tab" => cur.push_explicit("\t"),
@@ -196,17 +196,4 @@ pub(crate) fn resolve_general_ref(r: &quick_xml::events::BytesRef<'_>) -> Result
     quick_xml::escape::unescape(&formatted)
         .map(|s| s.into_owned())
         .map_err(|e| OdfError::Xml(e.to_string()))
-}
-
-fn parse_space_count(e: &quick_xml::events::BytesStart<'_>) -> usize {
-    for attr in e.attributes().flatten() {
-        if attr.key.local_name().as_ref() == b"c" {
-            if let Ok(s) = std::str::from_utf8(&attr.value) {
-                if let Ok(n) = s.parse::<usize>() {
-                    return n;
-                }
-            }
-        }
-    }
-    1
 }

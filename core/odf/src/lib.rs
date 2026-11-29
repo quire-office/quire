@@ -51,9 +51,12 @@ pub use table::{
 };
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use thiserror::Error;
 
-use quire_ooxml::{Change, ZipBundle};
+use quire_ooxml::{
+    Change, ZipBundle, ZipError, MAX_ENTRY_DECOMPRESSED_SIZE, MAX_TOTAL_DECOMPRESSED_SIZE,
+};
 
 /// ODF 標準 MIME 型別
 pub const ODT_MIMETYPE: &str = "application/vnd.oasis.opendocument.text";
@@ -125,6 +128,7 @@ pub struct OdfBundle {
     manifest: Manifest,
     changes: BTreeMap<String, Change>,
     extras: BTreeMap<String, Vec<u8>>,
+    decoded_bytes: AtomicUsize,
 }
 
 impl OdfBundle {
@@ -185,6 +189,7 @@ impl OdfBundle {
             manifest,
             changes: BTreeMap::new(),
             extras: BTreeMap::new(),
+            decoded_bytes: AtomicUsize::new(manifest_bytes.len()),
         })
     }
 
@@ -217,13 +222,29 @@ impl OdfBundle {
 
     /// 讀取特定條目之未壓縮位元組
     pub fn read_entry(&self, name: &str) -> Result<Vec<u8>, OdfError> {
-        self.zip
-            .entry(name)
-            .ok_or_else(|| OdfError::MissingEntry {
-                path: name.to_string(),
-            })?
-            .decoded()
-            .map_err(OdfError::Zip)
+        let entry = self.zip.entry(name).ok_or_else(|| OdfError::MissingEntry {
+            path: name.to_string(),
+        })?;
+        let used = self.decoded_bytes.load(Ordering::Relaxed);
+        let remaining = MAX_TOTAL_DECOMPRESSED_SIZE.saturating_sub(used);
+        let limit = MAX_ENTRY_DECOMPRESSED_SIZE.min(remaining);
+        let plain = entry.decoded_with_limit(limit).map_err(|e| match e {
+            ZipError::TooLarge { name, .. } if remaining < MAX_ENTRY_DECOMPRESSED_SIZE => {
+                OdfError::Zip(ZipError::TooLarge {
+                    name,
+                    limit: MAX_TOTAL_DECOMPRESSED_SIZE,
+                })
+            }
+            other => OdfError::Zip(other),
+        })?;
+        let prev = self.decoded_bytes.fetch_add(plain.len(), Ordering::Relaxed);
+        if prev.saturating_add(plain.len()) > MAX_TOTAL_DECOMPRESSED_SIZE {
+            return Err(OdfError::Zip(ZipError::TooLarge {
+                name: name.to_string(),
+                limit: MAX_TOTAL_DECOMPRESSED_SIZE,
+            }));
+        }
+        Ok(plain)
     }
 
     /// 掃描骨架與核心 XML 健康度

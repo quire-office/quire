@@ -156,7 +156,7 @@ impl Engine {
                 .to_string();
             }
         };
-        let diff = match self.roundtrip_check() {
+        let diff = match self.roundtrip_diff_bytes(&saved) {
             Ok(d) => d,
             Err(e) => {
                 // 對照本身失敗＝證據不完整，誠實 ok:false（絕不交假憑證）。

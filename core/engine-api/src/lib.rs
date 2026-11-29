@@ -1869,6 +1869,20 @@ impl Engine {
     // 刀 3 細相探針末個 r1b_nsub! 展開的計時點之後無人再讀（比照 `R1bProf::mark` 放行口徑）。
     #[allow(unused_assignments)]
     fn build_note_entries(&mut self) {
+        // main（安全補丁鏈 f88ce9e）的「雙空快速返回」原樣保留，且**排在搬運閘門
+        // 之前**：註腳＋尾註兩本體皆空 ⇒ 八欄位一律清空返還——這是 main 側補丁
+        // 的既有語意（不依賴搬運快取的獨立正當路徑），任何情況下都先於快取成立。
+        if self.doc.notes.footnotes.is_empty() && self.doc.notes.endnotes.is_empty() {
+            self.note_anchors.clear();
+            self.note_entries.clear();
+            self.note_of_anchor.clear();
+            self.mark_styles.clear();
+            self.end_note_anchors.clear();
+            self.end_note_entries.clear();
+            self.end_note_of_anchor.clear();
+            self.end_mark_styles.clear();
+            return;
+        }
         // R1-d 刀 3 整支搬運閘門（卡面規格：「註腳 part 未髒跳過
         // `build_note_entries`」）。正當性＝[`NoteCarryKey`] 的純函數論證：
         // 上一次產物的全部輸入軸逐軸 `PartialEq` 全等 ⇒ 重跑必然逐位元組還回
@@ -3684,10 +3698,15 @@ impl Engine {
     /// 已編輯過的 part 自動進白名單；其餘 entry 必須零失真。
     pub fn roundtrip_check(&self) -> Result<ZipDiff, EngineError> {
         let saved = self.save_docx()?;
+        self.roundtrip_diff_bytes(&saved)
+    }
+
+    /// 對已產出的 DOCX 位元組執行結構級 roundtrip 對照（避免重複壓縮 ZIP）。
+    pub(crate) fn roundtrip_diff_bytes(&self, saved: &[u8]) -> Result<ZipDiff, EngineError> {
         if self.touched.is_empty() {
-            Ok(diff_untouched(&self.original, &saved)?)
+            Ok(diff_untouched(&self.original, saved)?)
         } else {
-            Ok(diff_zip_structure(&self.original, &saved, &self.touched)?)
+            Ok(diff_zip_structure(&self.original, saved, &self.touched)?)
         }
     }
 
@@ -3804,10 +3823,16 @@ impl Engine {
         Ok(())
     }
 
-    /// 編輯 part 明文（標記白名單）。
+    /// 編輯 part 明文（標記白名單，並清除已失效的位元組 span 復原歷史）。
     pub fn set_part(&mut self, name: &str, bytes: Vec<u8>) {
-        self.touched.insert(name.to_string(), ());
         self.doc.set_part(name, bytes);
+        if self.doc.parts.get(name) == self.part_baselines.get(name) {
+            self.touched.remove(name);
+        } else {
+            self.touched.insert(name.to_string(), ());
+        }
+        self.undo_stack.clear();
+        self.redo_stack.clear();
     }
 
     /// 讀取 part 明文切片（唯讀檢視）。

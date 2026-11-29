@@ -394,18 +394,7 @@ fn push_inline(
     };
     match name {
         b"text:s" | b"s" => {
-            let mut n = 1usize;
-            if let Some(e) = e {
-                for attr in e.attributes().flatten() {
-                    if attr.key.local_name().as_ref() == b"c" {
-                        if let Ok(s) = std::str::from_utf8(&attr.value) {
-                            if let Ok(v) = s.parse::<usize>() {
-                                n = v;
-                            }
-                        }
-                    }
-                }
-            }
+            let n = e.map(crate::ws::parse_space_count).unwrap_or(1);
             text.push_str(&" ".repeat(n));
         }
         b"text:tab" | b"tab" => text.push('\t'),

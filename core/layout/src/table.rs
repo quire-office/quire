@@ -438,7 +438,7 @@ impl CellBlockGeom {
 /// 子樹全數、`Image` 不計）。`layout_table` pass 1 用它把巢狀子表的
 /// `ord_base` 之後的游標接續到正確位置（子樹 block 在外層樹佔用連續
 /// 序號區間，與 canonical 段索引的連續性同源）。
-fn count_text_blocks(input: &TableInput) -> usize {
+fn count_text_blocks(input: &TableInput, depth: usize) -> usize {
     input
         .rows
         .iter()
@@ -446,7 +446,13 @@ fn count_text_blocks(input: &TableInput) -> usize {
         .flat_map(|c| c.blocks.iter())
         .map(|b| match b {
             CellBlock::Text(_) => 1,
-            CellBlock::Table(n) => count_text_blocks(n),
+            CellBlock::Table(n) => {
+                if depth < MAX_NEST_DEPTH {
+                    count_text_blocks(n, depth + 1)
+                } else {
+                    0
+                }
+            }
             CellBlock::Image { .. } => 0,
         })
         .sum()
@@ -623,10 +629,12 @@ fn retext_walk(
     expect_old: &str,
     new_text: &str,
     touched: &mut bool,
+    depth: usize,
 ) {
     for row in input.rows.iter_mut() {
         for cell in row.cells.iter_mut() {
-            for (bi, b) in cell.blocks.iter_mut().enumerate() {
+            let mut text_i = 0usize;
+            for b in cell.blocks.iter_mut() {
                 match b {
                     CellBlock::Text(t) => {
                         if *cursor == target && *t == expect_old && *t != new_text {
@@ -637,14 +645,25 @@ fn retext_walk(
                             // 斷言，硬留會炸）。清空＝退回單樣式發射，與
                             // engine 側 `replace_paragraph_text`「新文字全
                             // 進首個有字 run、其餘清空」的契約同源。
-                            if let Some(spans) = cell.run_spans.get_mut(bi) {
+                            if let Some(spans) = cell.run_spans.get_mut(text_i) {
                                 spans.clear();
                             }
                         }
                         *cursor += 1;
+                        text_i += 1;
                     }
                     CellBlock::Table(n) => {
-                        retext_walk(n, cursor, target, expect_old, new_text, touched)
+                        if depth < MAX_NEST_DEPTH {
+                            retext_walk(
+                                n,
+                                cursor,
+                                target,
+                                expect_old,
+                                new_text,
+                                touched,
+                                depth + 1,
+                            );
+                        }
                     }
                     CellBlock::Image { .. } => {}
                 }
@@ -699,6 +718,7 @@ impl TableLayout {
             expect_old,
             new_text,
             &mut touched,
+            stored.depth,
         );
         if !touched {
             // 序號越界／現值不等於 `expect_old`（索引漂移煞車）／新舊同字／
@@ -710,6 +730,22 @@ impl TableLayout {
         // `line_h` 取本槽生效值（`layout_table` 內部 `.max(1.0)` 冪等，重播同尺）。
         let line_h = self.line_h;
         let fresh = layout_table(&stored.input, avail_w, line_h, &m, depth);
+        *self = fresh;
+        true
+    }
+
+    /// 以建槽輸入快照在新的可用寬／行高／字級下重排表格（`LayoutEngine::update_params` 用）。
+    /// 無快照（外部手搓幾何）時回傳 false、不動現況。
+    pub(crate) fn relayout(&mut self, avail_w: f32, line_h: f32, font_size_pt: f32) -> bool {
+        let Some(stored) = self.src.take() else {
+            return false;
+        };
+        let m = TextMeasurer::with_scale_and_punct(
+            font_size_pt,
+            stored.m.advance_scale(),
+            stored.m.punct_arm(),
+        );
+        let fresh = layout_table(&stored.input, avail_w, line_h, &m, stored.depth);
         *self = fresh;
         true
     }
@@ -987,8 +1023,8 @@ struct SliceWin {
 /// （外層視窗換算成子表的 (inner_start, inner_budget)，杜絕整張子表重畫）。
 /// valign 以**整個 block 的列高**為基準且各切片一致，續頁不再重複疊加 pad。
 fn frag_of_cell(tl: &TableLayout, cg: &CellGeom, w: SliceWin) -> CellFrag {
-    let win0 = tl.row_base[w.row] + w.band; // 切片視窗（全域帶）
-    let win1 = win0 + w.take;
+    let win0 = tl.row_base[w.row].saturating_add(w.band); // 切片視窗（全域帶）
+    let win1 = win0.saturating_add(w.take);
     let mut edges = cg.edges.clone();
     if !w.starts_row {
         edges[EDGE_TOP] = None; // 列被拆頁處不補造橫線
@@ -1006,7 +1042,9 @@ fn frag_of_cell(tl: &TableLayout, cg: &CellGeom, w: SliceWin) -> CellFrag {
     if !matches!(cg.merge, Some((_, false))) {
         // 根因 6：valign 錨點＝整個 merge block 的列總高（非單頁切片高 w.h），
         // 且所有切片共用同一 shift——續頁不再錯位、不再重複疊加 pad_top。
-        let block_bands = tl.row_base[cg.block_end_row] + tl.rows[cg.block_end_row].bands - block0;
+        let block_bands = tl.row_base[cg.block_end_row]
+            .saturating_add(tl.rows[cg.block_end_row].bands)
+            .saturating_sub(block0);
         // 精確高度口徑：帶高總和＋各列餘量（垂直邊距未滿帶的部分）。
         let block_h_pt = block_bands as f32 * tl.line_h
             + tl.rows[cg.block_head_row..=cg.block_end_row]
@@ -1025,7 +1063,7 @@ fn frag_of_cell(tl: &TableLayout, cg: &CellGeom, w: SliceWin) -> CellFrag {
             0.0
         };
         // 流式掃描：內容原點＋逐 block 累加（根因 2/3/4：max 並列假設→累加）。
-        let mut cur = block0 + cg.pad_top_bands;
+        let mut cur = block0.saturating_add(cg.pad_top_bands);
         'blocks: for bg in &cg.blocks {
             match bg {
                 CellBlockGeom::Text {
@@ -1083,10 +1121,10 @@ fn frag_of_cell(tl: &TableLayout, cg: &CellGeom, w: SliceWin) -> CellFrag {
                             });
                         }
                         // K6：逐 block 宣告行高（細尺下）或全域 lref（舊行為）。
-                        cur += *line_bands;
+                        cur = cur.saturating_add(*line_bands);
                     }
                     // bands 可多於 lines（空段佔帶）：游標補到 block 尾。
-                    cur = cur.max(start + *bands);
+                    cur = cur.max(start.saturating_add(*bands));
                 }
                 CellBlockGeom::Table {
                     layout,
@@ -1094,7 +1132,7 @@ fn frag_of_cell(tl: &TableLayout, cg: &CellGeom, w: SliceWin) -> CellFrag {
                     ord_base,
                 } => {
                     let nb0 = cur;
-                    let nb1 = cur + *bands;
+                    let nb1 = cur.saturating_add(*bands);
                     // 根因 5：子表只在與切片視窗相交的帶段發射——外層
                     // win0..win1 換算成子表的 (inner_start, inner_budget)，
                     // 完全在視窗外＝整塊不發射（第 2 頁不再從頭重畫子表）。
@@ -1123,7 +1161,7 @@ fn frag_of_cell(tl: &TableLayout, cg: &CellGeom, w: SliceWin) -> CellFrag {
                     // 跨頁切片（同子表根因 5 策略）：只在與切片視窗相交的
                     // 帶段發射，Rect 高＝可見帶段（續頁不重複整張）。
                     let ib0 = cur;
-                    let ib1 = cur + *bands;
+                    let ib1 = cur.saturating_add(*bands);
                     if ib1 > win0 && ib0 < win1 {
                         let vis0 = ib0.max(win0);
                         let vis1 = ib1.min(win1);
@@ -1168,6 +1206,8 @@ fn valign_shift(v: Valign, frag_h: f32, content_h: f32) -> f32 {
 const DEFAULT_SIDE_MARGIN_PT: f32 = 5.4; // 108 twip（Word TableNormal 預設）
 /// 巢狀表深度上限（防惡意深巢狀爆堆疊；超過即略過子表——老實不虛構）。
 const MAX_NEST_DEPTH: usize = 8;
+/// 單表最大欄數上限（防惡意 gridSpan/grid_pt 觸發天量分配或 OOM）。
+const MAX_TABLE_COLS: usize = 1024;
 
 /// 高度→帶數量化（ceil，至少 0）＋上限鉗制（t_c1fb4c69 S1-4）：非有限值
 /// （inf/NaN）與天量高度一律鉗到 [`MAX_PAGE_BANDS`]，負值歸 0——`as u32`
@@ -1220,8 +1260,12 @@ pub fn layout_table(
         line_h
     };
     // M1-band：格內一行文字的帶數（細尺下＝宣告行高等分份數；粗尺＝1＝舊行為）。
-    let lref = input.line_ref_bands.max(1);
-    let avail_w = avail_w.max(1.0);
+    let lref = input.line_ref_bands.clamp(1, crate::MAX_PAGE_BANDS);
+    let avail_w = if avail_w.is_finite() {
+        avail_w.max(1.0)
+    } else {
+        1.0
+    };
     let cols = resolve_columns(input, avail_w);
     let width = cols.iter().sum::<f32>().max(1.0);
     let x_off = table_x_off(input, width, avail_w);
@@ -1296,7 +1340,12 @@ pub fn layout_table(
             let line_bands_for = |idx: usize| -> u32 {
                 match cell.text_line_h_pt.get(idx) {
                     Some(h) if lref > 1 && h.is_finite() && *h > 0.0 => {
-                        ((*h / line_h).round() as u32).max(1)
+                        let v = (*h / line_h).round();
+                        if !v.is_finite() {
+                            crate::MAX_PAGE_BANDS
+                        } else {
+                            (v.max(1.0) as u32).min(crate::MAX_PAGE_BANDS)
+                        }
                     }
                     _ => lref,
                 }
@@ -1339,7 +1388,9 @@ pub fn layout_table(
                                 // K6：細尺下按本段宣告行高佔帶；無宣告／
                                 // 未細化＝lref（M1 口徑，粗尺＝1 舊行為）。
                                 let line_bands = line_bands_for(text_i);
-                                let bands = ls.len().max(1) as u32 * line_bands;
+                                let bands = u32::try_from(ls.len().max(1))
+                                    .unwrap_or(u32::MAX)
+                                    .saturating_mul(line_bands);
                                 // run 標注（L2-cellruns）：run_spans 以「文字
                                 // block 出現序」為尺（跳過非文字 block），
                                 // 缺位＝空＝單樣式舊行為。
@@ -1373,8 +1424,8 @@ pub fn layout_table(
                             // 超限跳過幾何時游標照進——否則後方 block 的 ord
                             // 會錯掛到子樹段號上。
                             let ord_base = ord_cursor;
-                            ord_cursor += count_text_blocks(n);
                             if depth < MAX_NEST_DEPTH {
+                                ord_cursor += count_text_blocks(n, depth + 1);
                                 let nl = layout_table(n, inner_w, line_h, m, depth + 1);
                                 let bands = nl.total_bands.max(1);
                                 blocks.push(CellBlockGeom::Table {
@@ -1389,10 +1440,16 @@ pub fn layout_table(
                             // 圖片＝atomic block：帶高 ceil(h/line_h)（至少 1，
                             // 鉗上限 S1-4）；寬只縮不放大（超出可用寬＝老實鉗進
                             // 格寬，不虛構溢出）。
-                            let bands = quant_bands(*h_pt, line_h).max(1);
+                            let h_clamped = if h_pt.is_finite() { h_pt.max(0.0) } else { 0.0 };
+                            let w_clamped = if w_pt.is_finite() {
+                                w_pt.min(inner_w).max(1.0)
+                            } else {
+                                1.0
+                            };
+                            let bands = quant_bands(h_clamped, line_h).max(1);
                             blocks.push(CellBlockGeom::Image {
-                                w_pt: w_pt.min(inner_w).max(1.0),
-                                h_pt: *h_pt,
+                                w_pt: w_clamped,
+                                h_pt: h_clamped,
                                 bands,
                             });
                         }
@@ -1401,9 +1458,15 @@ pub fn layout_table(
             }
             // 帶數總和也鉗上限：單邊 margin 已各自鉗制，但「上＋內容＋下」
             // 相加仍可能越過 MAX_PAGE_BANDS（病態輸入），一併收斂。
-            let content_bands =
-                (pad_top_bands + blocks.iter().map(|b| b.bands()).sum::<u32>() + pad_bottom_bands)
-                    .clamp(1, crate::MAX_PAGE_BANDS);
+            let content_bands = pad_top_bands
+                .saturating_add(
+                    blocks
+                        .iter()
+                        .map(|b| b.bands())
+                        .fold(0u32, u32::saturating_add),
+                )
+                .saturating_add(pad_bottom_bands)
+                .clamp(1, crate::MAX_PAGE_BANDS);
 
             let edges = resolve_cell_edges(cell, input, ri, ci, n_rows, n_cells);
             cells.push(CellGeom {
@@ -1549,7 +1612,7 @@ fn assign_merge_blocks(rows: &mut [RowGeom]) {
                     g.block_end_row = last;
                     g.block_tail = rr == last;
                     g.blocks.clear();
-                    g.content_bands = (g.pad_top_bands + g.pad_bottom_bands).max(1);
+                    g.content_bands = g.pad_top_bands.saturating_add(g.pad_bottom_bands).max(1);
                     g.edges[EDGE_TOP] = None; // block 內部橫線
                     if rr != last {
                         g.edges[EDGE_BOTTOM] = None;
@@ -1624,6 +1687,7 @@ fn compute_row_heights(tl: &mut TableLayout, input: &TableInput) {
             .and_then(|r| r.grow_floor_pt)
             .filter(|g| g.is_finite() && *g > 0.0)
         {
+            let grow = grow.min(crate::MAX_PAGE_BANDS as f32 * line_h);
             let cur_pt = bands as f32 * line_h + extra;
             if grow > cur_pt + 0.01 {
                 let need = quant_bands(grow, line_h);
@@ -1635,50 +1699,34 @@ fn compute_row_heights(tl: &mut TableLayout, input: &TableInput) {
         rg.extra_pt = extra;
     }
     // vMerge 餘額：head 內容帶高 > 參加列帶高總和→餘額補到 continue 列。
-    let n_rows = tl.rows.len();
-    let mut heads: Vec<(usize, usize, usize)> = Vec::new(); // (col, head, last)
-    for r in 0..n_rows {
-        for g in &tl.rows[r].cells {
-            if let Some((_, true)) = g.merge {
-                let col = g.col;
-                let mut last = r;
-                while last + 1 < n_rows
-                    && tl.rows[last + 1]
-                        .cells
-                        .iter()
-                        .any(|g2| g2.col == col && matches!(g2.merge, Some((_, false))))
-                {
-                    last += 1;
-                }
-                heads.push((col, r, last));
-            }
-        }
-    }
-    for (col, head, last) in heads {
-        if last <= head {
+    // 直接使用 assign_merge_blocks 以 (col, col_span) 精確定出的 block_end_row。
+    let heads: Vec<(usize, usize, u32)> = tl
+        .rows
+        .iter()
+        .enumerate()
+        .flat_map(|(r, rg)| {
+            rg.cells.iter().filter_map(move |g| {
+                matches!(g.merge, Some((_, true))).then_some((r, g.block_end_row, g.content_bands))
+            })
+        })
+        .collect();
+    for (head, last, need) in heads {
+        if last <= head || last >= tl.rows.len() {
             continue;
         }
-        let need = tl.rows[head]
-            .cells
+        let sum: u32 = tl.rows[head..=last]
             .iter()
-            .find(|g| g.col == col)
-            .map(|g| g.content_bands)
-            .unwrap_or(0);
-        let sum: u32 = tl.rows[head..=last].iter().map(|g| g.bands).sum();
+            .map(|g| g.bands)
+            .fold(0u32, u32::saturating_add);
         if need > sum {
             let extra = need - sum;
             let k = (last - head) as u32;
             let share = extra / k;
             let rem = extra % k;
-            // 等價改寫（clippy 1.100 needless_range_loop）：逐列補 share，末列再補餘數 rem。
-            // 原式 `for rr in head + 1..=last { tl.rows[rr].bands += share + if rr == last { rem } }`
-            // 語意完全保留：skip(head+1).take(last - head) 涵蓋索引 head+1..=last（含末列，
-            // 末列因此拿到 share＋rem，與原式同值）。k == 0 時上方 `extra / k` 先 panic，
-            // 故能走到本迴圈即 k >= 1（原式同此前提，空區間分支不可達）。
             for row in tl.rows.iter_mut().skip(head + 1).take(last - head) {
-                row.bands += share;
+                row.bands = row.bands.saturating_add(share);
             }
-            tl.rows[last].bands += rem;
+            tl.rows[last].bands = tl.rows[last].bands.saturating_add(rem);
         }
     }
 }
@@ -1689,7 +1737,7 @@ impl TableLayout {
         let mut acc = 0u32;
         for rg in &self.rows {
             self.row_base.push(acc);
-            acc += rg.bands;
+            acc = acc.saturating_add(rg.bands);
         }
         self.total_bands = acc;
         self.row_units = self.rows.iter().map(|r| r.bands as f32).collect();
@@ -1721,15 +1769,21 @@ fn resolve_columns(input: &TableInput, avail_w: f32) -> Vec<f32> {
     // K28：幽靈網格欄態（僅 tblGrid 路徑可判；回塞鎖下視同非幽靈）。
     let mut ghost = false;
     if !input.grid_pt.is_empty() {
-        cols = input.grid_pt.iter().map(|v| v.max(0.0)).collect();
+        cols = input
+            .grid_pt
+            .iter()
+            .take(MAX_TABLE_COLS)
+            .map(|v| if v.is_finite() { v.max(0.0) } else { 0.0 })
+            .collect();
         let n_used = input
             .rows
             .iter()
             .map(|r| {
                 r.cells
                     .iter()
-                    .map(|c| c.grid_span.max(1) as usize)
-                    .sum::<usize>()
+                    .map(|c| (c.grid_span.max(1) as usize).min(MAX_TABLE_COLS))
+                    .fold(0usize, usize::saturating_add)
+                    .min(MAX_TABLE_COLS)
             })
             .max()
             .unwrap_or(0)
@@ -1739,21 +1793,32 @@ fn resolve_columns(input: &TableInput, avail_w: f32) -> Vec<f32> {
             cols.truncate(n_used);
         }
     } else if let Some(row0) = input.rows.first() {
-        let n_cols: usize = row0.cells.iter().map(|c| c.grid_span.max(1) as usize).sum();
+        let n_cols: usize = row0
+            .cells
+            .iter()
+            .map(|c| (c.grid_span.max(1) as usize).min(MAX_TABLE_COLS))
+            .fold(0usize, usize::saturating_add)
+            .min(MAX_TABLE_COLS);
         if n_cols > 0 {
             cols = vec![0.0; n_cols];
             let mut idx = 0usize;
             for cell in &row0.cells {
-                let span = cell.grid_span.max(1) as usize;
+                if idx >= n_cols {
+                    break;
+                }
+                let span = (cell.grid_span.max(1) as usize).min(MAX_TABLE_COLS);
                 if let Some(w) = cell.width {
-                    let wpt = w.resolve(avail_w).max(1.0);
+                    let wpt = w.resolve(avail_w);
+                    let wpt = if wpt.is_finite() { wpt.max(1.0) } else { 1.0 };
                     for k in 0..span {
                         if idx + k < n_cols {
                             cols[idx + k] = wpt / span as f32;
+                        } else {
+                            break;
                         }
                     }
                 }
-                idx += span;
+                idx = idx.saturating_add(span);
             }
             if cols.iter().sum::<f32>() <= 0.0 {
                 cols = vec![avail_w / n_cols as f32; n_cols];

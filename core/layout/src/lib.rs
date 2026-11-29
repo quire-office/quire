@@ -295,7 +295,7 @@ impl LayoutParams {
     }
 
     pub fn margin(&self, side: usize) -> f32 {
-        self.margins_pt[side]
+        self.margins_pt.get(side).copied().unwrap_or(0.0)
     }
 
     /// 版心寬（pt）：頁寬減左右邊界。
@@ -321,18 +321,28 @@ impl LayoutParams {
     /// 這裡直接跳過減法，舊版算式原封不動），故渲染輸出零位移。
     pub fn per_page_lines(&self) -> usize {
         let line_h = self.line_h_pt();
+        if !line_h.is_finite() || line_h <= 0.0 {
+            return 1;
+        }
         // 預留正規化：負值／NaN 一律視同 0（防呆）。NaN 與任何值比較皆 false，
-        // 故先判 isnan 再判正負——順序反了會讓 NaN 走進比較分支。
+        // 故先判非有限再判正負——順序反了會讓 NaN 走進比較分支。
         let reserve = reserve_or_zero(self.footnote_reserve_pt);
         // 舊版算式（預留 0 時逐位元組等價）：版心高＝頁高−上邊界−下邊界。
         let mut content_h = self.page_h_pt - self.margin(MARGIN_TOP) - self.margin(MARGIN_BOTTOM);
+        if !content_h.is_finite() {
+            return 1;
+        }
         if reserve > 0.0 {
             content_h -= reserve;
         }
-        // 兜底順序：扣預留 → 以 line_h 夾底（版心至少容一行）→ 量化後 `.max(1)`。
+        // 兜底順序：扣預留 → 以 line_h 夾底（版心至少容一行）→ 量化後 `.clamp(1, MAX_PAGE_BANDS)`。
         // 病態預留（超過可用高）時版心被夾到 1 帶，容量恆 ≥1，絕不 panic、絕不為 0。
         let content_h = content_h.max(line_h);
-        ((content_h / line_h).floor() as usize).max(1)
+        let lines = (content_h / line_h).floor();
+        if !lines.is_finite() {
+            return MAX_PAGE_BANDS as usize;
+        }
+        (lines as usize).clamp(1, MAX_PAGE_BANDS as usize)
     }
 }
 
@@ -342,7 +352,13 @@ impl LayoutParams {
 /// 文件層級（`footnote_reserve_pt`）與逐頁表（`footnote_reserves_pt`）共用
 /// 此口徑：兩者語義同源（頁底註腳區要留多高），防呆規則必須一致。
 fn reserve_or_zero(v: f32) -> f32 {
-    if v.is_nan() || v <= 0.0 {
+    if !v.is_finite() {
+        if v.is_infinite() && v.is_sign_positive() {
+            1.0e9
+        } else {
+            0.0
+        }
+    } else if v <= 0.0 {
         0.0
     } else {
         v
@@ -730,7 +746,8 @@ fn effective_reserve_pt(p: &LayoutParams, page_index: usize) -> f32 {
 fn page_header_push_pt(p: &LayoutParams, page_index: usize) -> f32 {
     p.header_pushes_pt
         .get(page_index)
-        .map(|v| reserve_or_zero(*v))
+        .copied()
+        .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or(0.0)
 }
 
@@ -1089,6 +1106,8 @@ impl PackState {
 struct ReuseTail {
     /// 舊版面頁起頭位置（逐頁，嚴格單調）。
     starts: Vec<FlowPos>,
+    /// `starts[0]` 對應的舊版面頁序（`a + 1`），供檢查新舊頁序是否偏移。
+    base_page: usize,
     /// 尚未反映進版面的流項（本次編輯對象所在項）：收斂點流項必須 **大於**
     /// 它，否則尾段可能還含該項的舊內容，重用會吞掉編輯（不正確）。
     dirty: usize,
@@ -1105,12 +1124,27 @@ impl ReuseTail {
     }
 
     /// 當前頁邊界是否可收斂：與舊版面某頁起頭**同項同列同帶**，且起頭項
-    /// 已在髒項之後。此刻兩條掃描的狀態完全相同——游標同位、cur 剛清空、
-    /// cur_spec 同（由起頭項 index 經 item_sections 決定，index 永不移位），
-    /// 而其後的流逐項相同（髒項之後的內容未動）。掃描是決定性的 ⇒ 自此
-    /// 必然重播舊頁序列，舊尾段可整段重用。
-    fn can_converge(&self, page_start: FlowPos) -> bool {
-        self.starts.get(self.head) == Some(&page_start) && page_start.0 > self.dirty
+    /// 已在髒項之後。若新舊頁序偏移（`new_page_idx != k`）且自較小頁序起
+    /// 存在任何非零逐頁預留／頁首推下，則頁容量／頂推已不再對齊，禁止尾段重用。
+    fn can_converge(&self, page_start: FlowPos, new_page_idx: usize, p: &LayoutParams) -> bool {
+        if self.starts.get(self.head) != Some(&page_start) || page_start.0 <= self.dirty {
+            return false;
+        }
+        let k = self.base_page + self.head;
+        if new_page_idx != k {
+            let from = new_page_idx.min(k);
+            let has_nonzero_from = |v: &[f32]| {
+                v.get(from..)
+                    .is_some_and(|s| s.iter().any(|&x| reserve_or_zero(x) > 0.0))
+            };
+            if has_nonzero_from(&p.footnote_reserves_pt)
+                || has_nonzero_from(&p.endnote_reserves_pt)
+                || has_nonzero_from(&p.header_pushes_pt)
+            {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -1300,7 +1334,7 @@ fn pack_run(
         // 當前頁序＝已 flush 的頁數（`fresh_page` 以 `out.len()` 為頁序落章，
         // 故正在組裝的這一頁其序號就是 `out.len()`）。逐頁預留表以頁序索引，
         // 故每頁的容量各自獨立（Word 的頁底註腳區逐頁成立）。
-        let cap = section_capacity(p, &spec.geo, out.len());
+        let cap = section_capacity(p, &spec.geo, out.len()).min(MAX_PAGE_BANDS as usize);
         // 圖片項（t_a1397522）：atomic block——本頁放不下整塊就整塊推到下一頁
         // （Word 同款）。bands>cap 的巨型圖只能頂格放（cur_used==0 時不換頁，
         // 容許溢出——否則無限換頁）。
@@ -1392,15 +1426,18 @@ fn pack_run(
         // 斷點前的行已在 cur＝留在原頁，其後一切開新頁（Word 硬斷語義）。
         let hard = match &flow[fi] {
             FlowItem::Text { para } => {
-                let pl = pls[*para];
-                (li < pl.lines.len() && pl.para_breaks.binary_search(&li).is_ok())
-                    || (li == 0
-                        && band == 0
-                        && fi > 0
-                        && fi + 1 == flow.len()
-                        && pl.lines.len() == 1
-                        && pl.lines[0].text.is_empty()
-                        && !pl.para_breaks.is_empty())
+                if let Some(pl) = pls.get(*para) {
+                    (li < pl.lines.len() && pl.para_breaks.binary_search(&li).is_ok())
+                        || (li == 0
+                            && band == 0
+                            && fi > 0
+                            && fi + 1 == flow.len()
+                            && pl.lines.len() == 1
+                            && pl.lines[0].text.is_empty()
+                            && !pl.para_breaks.is_empty())
+                } else {
+                    false
+                }
             }
             // 表格切片與圖片佔位項不帶段內斷點（格內 br 屬表格跨頁卡範圍）。
             _ => false,
@@ -1476,7 +1513,7 @@ fn pack_run(
             // 收斂檢查在 flush 後：新頁起頭（== 游標）對齊舊版面 ⇒ 往後可重用。
             if let Some(t) = policy.reuse.as_mut() {
                 t.advance(st.page_start);
-                if t.can_converge(st.page_start) {
+                if t.can_converge(st.page_start, out.len(), p) {
                     return PackOutcome::Converged;
                 }
             }
@@ -1493,6 +1530,10 @@ fn pack_run(
         let line_h = p.line_h_pt();
         match &flow[fi] {
             FlowItem::Text { para } => {
+                if *para >= pls.len() || li >= pls[*para].lines.len() {
+                    st.cursor = (fi + 1, 0, 0);
+                    continue;
+                }
                 // K1：段前距帶落在首行之前（行帶索引＝已佔帶＋before），
                 // 段後距帶落在末行之後（影響後續流項起點）。零時恆等舊式。
                 let before_b = para_before(*para, li);
@@ -1843,19 +1884,25 @@ fn attach_floating_images(
         pg.floating_images.clear();
     }
     // 段落 → 流項下標（文字項＝其本身；表格內部段落＝該表格項）。
-    let mut para_fi: Vec<usize> =
-        vec![usize::MAX; images.iter().map(|i| i.para).max().map_or(0, |m| m + 1)];
+    // 僅為浮動圖實際引用之段落建表，避免畸形大 para 導致 m + 1 溢位或 OOM。
+    let mut para_fi: std::collections::HashMap<usize, usize> = images
+        .iter()
+        .filter(|i| i.anchor.is_some())
+        .map(|i| (i.para, usize::MAX))
+        .collect();
     for (fi, item) in flow.iter().enumerate() {
         match item {
             FlowItem::Text { para } => {
-                if *para < para_fi.len() {
-                    para_fi[*para] = fi;
+                if let Some(slot) = para_fi.get_mut(para) {
+                    *slot = fi;
                 }
             }
             FlowItem::Table { slot } => {
                 let t = &tables[*slot];
-                for p in t.para_start..t.para_end.min(para_fi.len()) {
-                    para_fi[p] = fi;
+                for (&p, v) in para_fi.iter_mut() {
+                    if t.para_start <= p && p < t.para_end {
+                        *v = fi;
+                    }
                 }
             }
             FlowItem::Image { .. } => {}
@@ -1865,7 +1912,7 @@ fn attach_floating_images(
         let Some(a) = im.anchor else {
             continue;
         };
-        let fi = *para_fi.get(im.para).unwrap_or(&usize::MAX);
+        let fi = para_fi.get(&im.para).copied().unwrap_or(usize::MAX);
         if fi == usize::MAX {
             continue; // 錨定段落不在流（畸形）：不虛構放置
         }
@@ -2577,7 +2624,18 @@ impl LayoutEngine {
     /// 改變逐段可用寬，留舊快取有錯斷行風險（正確性優先於增量速度；
     /// 收斂迴圈最多 `MAX_CONVERGE_ROUNDS` 次，代價有界）。
     pub fn update_params(&mut self, params: LayoutParams) {
+        let need_table_relayout = !break_width_axis_equal(&self.params, &params)
+            || self.params.line_h_pt() != params.line_h_pt();
         self.params = params;
+        if need_table_relayout {
+            let line_h = self.params.line_h_pt();
+            let font_size = self.params.font_size_pt;
+            for slot in &mut self.tables {
+                let geo = effective_section(&self.params, &self.sections, slot.para_start).geo;
+                let avail_w = (geo.page_w_pt - geo.margin_left_pt - geo.margin_right_pt).max(1.0);
+                slot.layout.relayout(avail_w, line_h, font_size);
+            }
+        }
         self.cache = vec![None; self.cache.len()];
         self.rebuild_full();
     }
@@ -2763,6 +2821,7 @@ impl LayoutEngine {
         // 收斂候選：a+1 頁起的舊頁起頭（a 頁含髒項，永不收斂）。
         let mut reuse = ReuseTail {
             starts: self.starts[a + 1..].to_vec(),
+            base_page: a + 1,
             dirty: fi,
             head: 0,
         };
