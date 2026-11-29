@@ -2279,6 +2279,34 @@ pub static R1D_BREAK_REUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 /// R1-d 刀 2 量測探針：段落斷行「實跑」段數（快取未命中 ⇒ 真走 KP 斷行）。
 pub static R1D_BREAK_BUILT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+// HOTFIX-R1B 鐵律：庫碼計時一律經 cfg 隔離抽象——wasm32-unknown-unknown 上
+// `std::time::Instant::now()` 直接 panic（time not implemented → unreachable），
+// 本 crate 會編進 wasm 產物。形態與 `core/engine-api` 的 `r1b_now()` 同構
+// （layout 不得反向依賴 engine-api，故在本 crate 內複刻同口徑；掃描鎖認得
+// `#[cfg(not(target_arch = "wasm32"))]` 護欄）。
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn r1b_now() -> Option<std::time::Instant> {
+    Some(std::time::Instant::now())
+}
+
+/// wasm32 臂：回 `None`，整條路徑與 Instant 類零關聯。
+#[cfg(target_arch = "wasm32")]
+#[inline]
+fn r1b_now() -> Option<std::time::Instant> {
+    None
+}
+
+/// 對 `Option<Instant>` 起點取「經過毫秒」；wasm32 恆 `None` ⇒ 回 0.0
+/// （呼叫端只在 `R1B_PROFILE` 開啟時才讀它，native 數值路徑與舊碼逐運算元同式）。
+#[inline]
+fn r1b_ms_since(t: Option<std::time::Instant>) -> f64 {
+    match t {
+        Some(t) => t.elapsed().as_secs_f64() * 1000.0,
+        None => 0.0,
+    }
+}
+
 /// R1-d 刀 2 探針快照（layout 層兩欄）：`(斷行實跑, 斷行搬運)`。
 pub fn break_probe_snapshot() -> (u64, u64) {
     (
@@ -2544,15 +2572,16 @@ impl LayoutEngine {
         // 「斷行（break_para）」與「打包（paginate_flow）」兩段，供斷行快取
         // 搬運刀選點（實錄見 docs/r1b-perf-baseline.md R1-d 章）。
         let prof = std::env::var_os("R1B_PROFILE").is_some();
-        let t_all = std::time::Instant::now();
+        // HOTFIX-R1B 鐵律：庫碼計時一律經 r1b_now()／r1b_ms_since()（wasm32 零 Instant）。
+        let t_all = r1b_now();
         let n_dirty = self.cache.iter().filter(|c| c.is_none()).count();
         let mut break_ms = 0.0f64;
         for i in 0..self.cache.len() {
             if self.cache[i].is_none() {
-                let t = std::time::Instant::now();
+                let t = r1b_now();
                 let pl = self.break_para(i);
                 if prof {
-                    break_ms += t.elapsed().as_secs_f64() * 1000.0;
+                    break_ms += r1b_ms_since(t);
                 }
                 self.cache[i] = Some(pl);
             }
@@ -2576,7 +2605,7 @@ impl LayoutEngine {
         self.starts = starts;
         self.pending = None;
         if prof {
-            let total = t_all.elapsed().as_secs_f64() * 1000.0;
+            let total = r1b_ms_since(t_all);
             let pack_ms = total - break_ms;
             eprintln!(
                 "  [R1B·sub] rebuild_full       {total:8.1} ms（break {break_ms:.1} ＋ pack {pack_ms:.1}，髒段 {n_dirty}/{}）",
