@@ -27,8 +27,8 @@ mod theme;
 mod zip_struct;
 
 pub use chart::{
-    parse_chart, read_charts_from_docx, read_charts_from_parts, scan_chart_mounts, ChartAxis,
-    ChartDoc, ChartMount, ChartSeries,
+    document_mentions_chart, parse_chart, read_charts_from_docx, read_charts_from_parts,
+    scan_chart_mounts, ChartAxis, ChartDoc, ChartMount, ChartSeries,
 };
 pub use databind::{resolve_binding, SdtBinding};
 pub use diff::{diff_untouched, diff_zip_structure, EntryDiff, ZipDiff, ZipStructureError};

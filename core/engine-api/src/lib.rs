@@ -268,6 +268,16 @@ static R1D_NOTE_LAYOUT_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 /// R1-d 刀 3 量測探針：`layout_entry` 實跑（memo 未命中）次數。
 static R1D_NOTE_LAYOUT_BUILT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// R1-e 刀 1 量測探針：圖表掃描「**守門跳過**」次數（明文連 `chart` 字串都不含
+/// ⇒ `scan_chart_mounts` 的 12MiB 全掃必然白掃，直接給空清單）。
+/// 考卷 `r1e_chart_scan_gate` 燈 2 以本欄 >0 證明守門路徑真的被走到（防恆真假綠）。
+static R1E_CHART_GATE_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// R1-e 刀 1 量測探針：圖表掃描「**照舊全掃**」次數（守門回 true，含偽陽性）。
+/// 燈 3（圖表檔必全掃鎖）的鑑別力來源：真有圖表的檔必須落在本欄，
+/// 否則守門就是在吃掉 F1 的發射（燈 1 同形鎖會紅，但只有本欄能區分
+/// 「守門從沒放行過」與「守門放行對了」）。
+static R1E_CHART_GATE_BUILT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// R1-d 刀 3：[`Engine::build_note_entries`] 的**輸入指紋**（整支搬運閘門的
 /// 判準）。正當性與刀 1／刀 2 同構：`build_note_entries` 是這些輸入的**純函數**
 /// （無 IO、無環境全域可變態，唯一環境依賴＝`K6_AUTO_PITCH_BUGGY` 已入鍵），
@@ -1274,6 +1284,11 @@ impl Engine {
         // 全鏈純讀取派生——parts／bundle 一個位元組都不碰（round-trip 零影響）。
         let (hf, hf_parts, even_odd, sec_geo) =
             build_hf_layer(parts, &sections, Some(&style_table), &theme);
+        // R1-e 標籤誠實化（未設 `R1B_PROFILE` 時零行為變動）：把 `build_hf_layer`
+        // 單獨拆窗。bug65649 `headerReference`／`footerReference` 實測皆 **0**
+        // （檔內無任何頁首頁尾宣告），若該窗仍吃掉可觀時間，代表成本不長在
+        // 「解析標頭 part」而長在「逐位元組掃 `word/document.xml` 找宣告」。
+        prof.sub("hf層");
         // 節幾何全表（尾註頁的末節幾何用）：`sec_geo` 只在檔案宣告頁首頁尾時
         // 才有值（`build_hf_layer` 在無宣告時回空表），尾註不能靠它——另存
         // 一份全表（純讀取派生）。
@@ -1283,7 +1298,30 @@ impl Engine {
         }
         // F1（卡 t_f3acd271）：圖表採集——純讀取 parts（見 Engine::charts 註解）。
         // 開檔期一次解析、發射期零解析成本；無圖表檔＝空清單（零擾動）。
-        let mut charts = quire_ooxml::read_charts_from_parts(parts, &theme);
+        // R1-e 刀 1：存在性守門（比照 R1-d 刀 3 `sect_note_pr_gated` 口徑）——
+        // 明文連 `chart` 字串都不含時，`scan_chart_mounts` 的 12MiB quick-XML
+        // 全掃必回空表（圖表掛載的必要條件是 `graphicData/@uri` 命中含 `chart`
+        // 子串的命名空間），跳過它＝輸出逐位元組同值。bug65649 實測該全掃
+        // 15.3–18.9ms／呼叫、掛載 0 個＝純白掃；找名字串本身僅 2.0ms。
+        //
+        // 回塞鎖（燈 2 鑑別力）：`R1E_CHART_GATE_BUGGY=1`＝把守門刷回「恆等
+        // 放行」＝刀 1 前的舊行為（每次無條件全掃）。由
+        // `scripts/r1e_chart_gate_buggy_replay.sh` 在**外部** export，考卷進程
+        // 內不設 env（比照 `R1D_NOTE_CARRY_BUGGY`／`F1_CHART_BUGGY` 紀律）。
+        let gate_buggy = std::env::var_os("R1E_CHART_GATE_BUGGY").is_some();
+        // 無 document.xml ⇒ `unwrap_or(false)`＝不放行跳過＝照舊呼叫
+        // `read_charts_from_parts`（其自身回空表）＝舊行為逐字不变。
+        let gate_skip = !gate_buggy
+            && parts
+                .get("word/document.xml")
+                .is_some_and(|xml| !quire_ooxml::document_mentions_chart(xml));
+        let mut charts = if gate_skip {
+            R1E_CHART_GATE_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Vec::new()
+        } else {
+            R1E_CHART_GATE_BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            quire_ooxml::read_charts_from_parts(parts, &theme)
+        };
         // 回塞鎖（燈 3 鑑別力）：`F1_CHART_BUGGY=1`＝刷回「圖表 part 從未被
         // 解析、遑論發射」的舊行為——考卷燈 2 必回紅，證明它抓得到本缺口。
         if std::env::var_os("F1_CHART_BUGGY").is_some() {
@@ -3666,6 +3704,16 @@ impl Engine {
         )
     }
 
+    /// R1-e 刀 1：圖表掃描守門探針 `(照舊全掃, 守門跳過)`——考卷
+    /// `r1e_chart_scan_gate` 用它證明守門兩側都被走到（無圖表檔跳過、
+    /// 有圖表檔放行），口徑比照 [`Engine::note_memo_probe`]。
+    pub fn chart_gate_probe() -> (u64, u64) {
+        (
+            R1E_CHART_GATE_BUILT.load(std::sync::atomic::Ordering::Relaxed),
+            R1E_CHART_GATE_SKIPPED.load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
     /// R1-d 探針歸零（AtomicU64，跨考卷平行安全）。
     pub fn reset_derive_probe() {
         quire_layout::reset_break_probe();
@@ -3676,6 +3724,8 @@ impl Engine {
             &R1D_NOTE_SKIPPED,
             &R1D_NOTE_LAYOUT_BUILT,
             &R1D_NOTE_LAYOUT_HITS,
+            &R1E_CHART_GATE_BUILT,
+            &R1E_CHART_GATE_SKIPPED,
         ] {
             c.store(0, std::sync::atomic::Ordering::Relaxed);
         }

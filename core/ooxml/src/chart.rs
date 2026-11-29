@@ -255,6 +255,33 @@ pub fn read_charts_from_docx(bytes: &[u8], theme: &ThemeColors) -> Vec<(ChartMou
     read_charts_from_parts(&parts, theme)
 }
 
+/// R1-e 刀 1：圖表掛載的**存在性守門**（位元組級次串搜尋，零解析）。
+///
+/// 口徑完全比照 [`crate::sections_declare_note_pr`]（R1-d 刀 3 的守門寫法）。
+/// 動機（實測，非推測）：`scan_chart_mounts` 是整份 `word/document.xml` 的
+/// quick-XML 全掃（bug65649 12.0MiB 實測 **15.3–18.9ms**／呼叫，且該檔實測
+/// `chart` 字串出現 **0** 次、掛載 **0** 個＝純白掃）。
+///
+/// 判準是**必要條件**而非充分條件，方向保守：
+/// * 一個掛載要被採納，`scan_chart_mounts` 必須先在 `w:graphicData/@uri` 上
+///   命中 `is_chart_uri`，而該比對的兩個命名空間常式（`CHART_NS_TRANSITIONAL`
+///   ／`CHART_NS_STRICT`）**都含 `chart` 子串** ⇒ 明文若完全不含 `chart`
+///   字串，`is_chart` 恆 `false` ⇒ 掛載恆空 ⇒ `read_charts_from_parts` 本就
+///   回空清單。守門回 `false` 時跳過全掃，**輸出與現行實作逐位元組同值**
+///   （空清單就是空清單，無「清單下標 == section id」那類公約問題）。
+/// * 回 `true` ⇒ 可能有（含偽陽性：任何文字內容、屬性值、別的命名空間出現
+///   `chart` 都算）⇒ 照舊全掃。偽陽性只多花一次全掃，不改任何輸出。
+/// * 非 UTF-8 明文 ⇒ 回 `true` 走舊全掃（容錯口徑同
+///   [`crate::sections_declare_note_pr`]）。
+pub fn document_mentions_chart(xml: &[u8]) -> bool {
+    match std::str::from_utf8(xml) {
+        // `str::find` 對字串樣板走 memchr（SIMD 首字節掃描）：12MiB 級的找名
+        // 實測 2.0ms，對照省下的 15–19ms 全掃＝淨賺 ~13–17ms／呼叫。
+        Ok(hay) => hay.find("chart").is_some(),
+        Err(_) => true,
+    }
+}
+
 /// [`read_charts_from_docx`] 的 parts 版（供已有 `OoxmlDoc::parts` 的呼叫端重用）。
 pub fn read_charts_from_parts(
     parts: &BTreeMap<String, Vec<u8>>,
