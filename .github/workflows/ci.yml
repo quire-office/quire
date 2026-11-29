@@ -109,7 +109,7 @@ jobs:
       # check 只證明過型，連結才是 wasm 殼真正的收尾；三個 OS 各自的 rust-lld 都要能產貨。
       - name: wasm 殼實際連結出 .wasm（全平台）
         run: |
-          cargo build --target wasm32-unknown-unknown -p quire-web
+          cargo build --target wasm32-unknown-unknown -p quire-web -p quire-web-collab
           ls -l target/wasm32-unknown-unknown/debug/*.wasm
 
       - name: ★ 拆包＋分層鐵律——CRDT 只准活在協作分塊；core↛shells
@@ -169,7 +169,7 @@ jobs:
 
       - name: wasm 殼實際連結出 .wasm
         run: |
-          cargo build --target wasm32-unknown-unknown -p quire-web
+          cargo build --target wasm32-unknown-unknown -p quire-web -p quire-web-collab
           ls -l target/wasm32-unknown-unknown/debug/*.wasm
 
       - name: ★ 拆包＋分層鐵律——CRDT 只准活在協作分塊；core↛shells
@@ -186,19 +186,27 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
-      - name: ★ 時鐘護欄掃描——core 庫碼不得有無 cfg 的 Instant/SystemTime 呼叫（HOTFIX-R1B 防再犯鎖）
-        run: node scripts/wasm-clock-scan.mjs
+      - name: ★ 時鐘護欄掃描——core 與 wasm 殼碼不得有無 cfg 的 Instant/SystemTime 呼叫（HOTFIX-R1B 防再犯鎖）
+        run: |
+          node scripts/wasm-clock-scan.mjs --self-test
+          node scripts/wasm-clock-scan.mjs
       - name: 建置兩個 wasm 分塊（首包＋協作）
         run: |
           cd shells/web && npm ci
           npm run build:wasm
           npm run build:collab
+      - name: npm 依賴安全審計（high 以上擋紅）
+        working-directory: shells/web
+        run: npm audit --audit-level=high
       - name: vite 打包 demo（驗證 code-splitting 真實性）
         run: cd shells/web && npm run build:demo
       - name: ★ 包體積閘門——首包 gzip<3MB＋假拆包符號檢查（記錄進 log+artifact）
         run: node scripts/check-wasm-size.mjs --json build/wasm-size.json
       - name: Node smoke——兩個分塊真實功能（開檔/編輯/協作合併，免瀏覽器）
         run: node scripts/wasm-smoke.mjs
+      - name: Node smoke（ODT＋表格契約）
+        working-directory: shells/web
+        run: npm run test:odt && npm run test:tables
       - name: ★ IME 注入閘門——注音/倉頌/emoji 經隱形 contenteditable 錨點進引擎（Playwright+CDP）
         run: |
           python3 -m pip install --quiet playwright
@@ -236,4 +244,8 @@ jobs:
             echo "::error::CI 未全綠（cross-platform=$result_x, macos=$result_m, wasm-size=$result_s, macos_ok=$macos_ok）——見各 job log"
             exit 1
           fi
-          echo "✓ 三 OS ×（native + wasm32）＋拆包/體積閘門全綠"
+          if [ "$result_m" = "skipped" ]; then
+            echo "✓ 雙 OS（ubuntu + windows，macOS 已略過）×（native + wasm32）＋拆包/體積閘門全綠"
+          else
+            echo "✓ 三 OS ×（native + wasm32）＋拆包/體積閘門全綠"
+          fi

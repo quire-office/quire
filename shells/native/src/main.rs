@@ -4,8 +4,38 @@
 mod render_svg;
 
 use quire_engine::{dump_display_lists_json, xlsx_roundtrip_diff, Engine, XlsxDoc};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+
+const MAX_INPUT_FILE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_DIR_DEPTH: usize = 32;
+
+fn read_file_bounded(path: &Path) -> std::io::Result<Vec<u8>> {
+    let file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if meta.len() > MAX_INPUT_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "檔案超過上限（{} bytes > {} bytes）",
+                meta.len(),
+                MAX_INPUT_FILE_BYTES
+            ),
+        ));
+    }
+    let cap = usize::try_from(meta.len()).unwrap_or(0).min(16 * 1024 * 1024);
+    let mut buf = Vec::with_capacity(cap);
+    let mut limited = file.take(MAX_INPUT_FILE_BYTES + 1);
+    limited.read_to_end(&mut buf)?;
+    if u64::try_from(buf.len()).unwrap_or(u64::MAX) > MAX_INPUT_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("檔案超過上限（> {MAX_INPUT_FILE_BYTES} bytes）"),
+        ));
+    }
+    Ok(buf)
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
@@ -90,7 +120,7 @@ fn main() -> ExitCode {
         return cmd_layout_meta(&args[2], cmd == "paragraphs");
     }
     let path = &args[2];
-    let bytes = match std::fs::read(path) {
+    let bytes = match read_file_bounded(Path::new(path)) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("讀檔失敗 {path}: {e}");
@@ -185,7 +215,7 @@ fn render(rest: &[String], usage: &str) -> ExitCode {
         .and_then(|s| s.to_str())
         .unwrap_or("doc")
         .to_string();
-    let bytes = match std::fs::read(&src) {
+    let bytes = match read_file_bounded(&src) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("讀檔失敗 {target}: {e}");
@@ -275,7 +305,7 @@ fn cmd_save(rest: &[String], usage: &str) -> ExitCode {
         eprintln!("save 需要 --out <path>\n{usage}");
         return ExitCode::from(2);
     };
-    let bytes = match std::fs::read(&target) {
+    let bytes = match read_file_bounded(Path::new(&target)) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("讀檔失敗 {target}: {e}");
@@ -320,7 +350,7 @@ fn cmd_save(rest: &[String], usage: &str) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    if let Some(par) = out.parent() {
+    if let Some(par) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
         if let Err(e) = std::fs::create_dir_all(par) {
             eprintln!("建立輸出目錄失敗 {}: {e}", par.display());
             return ExitCode::from(1);
@@ -359,7 +389,7 @@ fn cmd_save(rest: &[String], usage: &str) -> ExitCode {
 
 /// paragraphs / pagebreaks 子命令：段落→頁對照與分頁斷點（純讀取，不存檔）。
 fn cmd_layout_meta(path: &str, paragraphs: bool) -> ExitCode {
-    let bytes = match std::fs::read(path) {
+    let bytes = match read_file_bounded(Path::new(path)) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("讀檔失敗 {path}: {e}");
@@ -495,7 +525,7 @@ fn roundtrip(rest: &[String], usage: &str) -> ExitCode {
             .filter(|p| p.exists())
     });
     let quarantine: std::collections::BTreeMap<String, String> = match &qpath {
-        Some(p) => match std::fs::read(p) {
+        Some(p) => match read_file_bounded(p) {
             Ok(b) => serde_json::from_slice::<QuarantineFile>(b.as_slice())
                 .map(|q| q.files)
                 .unwrap_or_else(|e| {
@@ -546,7 +576,7 @@ fn roundtrip(rest: &[String], usage: &str) -> ExitCode {
     let mut failed = 0usize;
     let mut identical = 0usize;
     for file in &files {
-        let bytes = match std::fs::read(file) {
+        let bytes = match read_file_bounded(file) {
             Ok(b) => b,
             Err(e) => {
                 eprintln!("讀檔失敗 {}: {e}", file.display());
@@ -627,7 +657,7 @@ fn roundtrip(rest: &[String], usage: &str) -> ExitCode {
 fn collect_docx(path: &Path) -> std::io::Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     if path.is_dir() {
-        collect_dir(path, &mut out)?;
+        collect_dir(path, &mut out, MAX_DIR_DEPTH)?;
         out.sort();
     } else if path.exists() {
         out.push(path.to_path_buf());
@@ -640,14 +670,26 @@ fn collect_docx(path: &Path) -> std::io::Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-fn collect_dir(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+fn collect_dir(dir: &Path, out: &mut Vec<PathBuf>, max_depth: usize) -> std::io::Result<()> {
+    if max_depth == 0 {
+        return Ok(());
+    }
     for entry in std::fs::read_dir(dir)? {
-        let p = entry?.path();
-        if p.is_dir() {
-            collect_dir(&p, out)?;
-        } else if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-            n.to_ascii_lowercase().ends_with(".docx") && !n.starts_with('.') && !n.starts_with("~$")
-        }) {
+        let entry = entry?;
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            continue;
+        }
+        let p = entry.path();
+        if ft.is_dir() {
+            collect_dir(&p, out, max_depth - 1)?;
+        } else if ft.is_file()
+            && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                n.to_ascii_lowercase().ends_with(".docx")
+                    && !n.starts_with('.')
+                    && !n.starts_with("~$")
+            })
+        {
             out.push(p);
         }
     }
@@ -690,7 +732,7 @@ fn roundtrip_xlsx(rest: &[String], usage: &str) -> ExitCode {
     let mut failed = 0usize;
     let mut identical = 0usize;
     for file in &files {
-        let bytes = match std::fs::read(file) {
+        let bytes = match read_file_bounded(file) {
             Ok(b) => b,
             Err(e) => {
                 eprintln!("讀檔失敗 {}: {e}", file.display());
@@ -753,7 +795,7 @@ fn roundtrip_xlsx(rest: &[String], usage: &str) -> ExitCode {
 
 /// xlsx-info 子命令：workbook 最小模型 JSON 直出（除錯/斷言用）。
 fn xlsx_info(path: &str) -> ExitCode {
-    let bytes = match std::fs::read(path) {
+    let bytes = match read_file_bounded(Path::new(path)) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("讀檔失敗 {path}: {e}");
@@ -785,7 +827,7 @@ fn xlsx_info(path: &str) -> ExitCode {
 /// 發射的頁首／頁尾段數與字數，不計進 `paragraph_count`／`total_text_len`）。
 /// 非零離開碼＝開檔／投影／頁首尾指派失敗（老實報錯，不吞）。
 fn odt_render(path: &str) -> ExitCode {
-    let bytes = match std::fs::read(path) {
+    let bytes = match read_file_bounded(Path::new(path)) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("讀檔失敗 {path}: {e}");
@@ -881,7 +923,7 @@ fn odt_dump(rest: &[String]) -> ExitCode {
         },
         None => None,
     };
-    let bytes = match std::fs::read(path) {
+    let bytes = match read_file_bounded(Path::new(path)) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("讀檔失敗 {path}: {e}");
@@ -933,7 +975,7 @@ fn odt_dump(rest: &[String]) -> ExitCode {
 fn collect_xlsx(path: &Path) -> std::io::Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     if path.is_dir() {
-        collect_xlsx_dir(path, &mut out)?;
+        collect_xlsx_dir(path, &mut out, MAX_DIR_DEPTH)?;
         out.sort();
     } else if path.exists() {
         out.push(path.to_path_buf());
@@ -946,17 +988,27 @@ fn collect_xlsx(path: &Path) -> std::io::Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-fn collect_xlsx_dir(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+fn collect_xlsx_dir(dir: &Path, out: &mut Vec<PathBuf>, max_depth: usize) -> std::io::Result<()> {
+    if max_depth == 0 {
+        return Ok(());
+    }
     for entry in std::fs::read_dir(dir)? {
-        let p = entry?.path();
-        if p.is_dir() {
-            collect_xlsx_dir(&p, out)?;
-        } else if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-            let l = n.to_ascii_lowercase();
-            (l.ends_with(".xlsx") || l.ends_with(".xlsm"))
-                && !n.starts_with('.')
-                && !n.starts_with("~$")
-        }) {
+        let entry = entry?;
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            continue;
+        }
+        let p = entry.path();
+        if ft.is_dir() {
+            collect_xlsx_dir(&p, out, max_depth - 1)?;
+        } else if ft.is_file()
+            && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                let l = n.to_ascii_lowercase();
+                (l.ends_with(".xlsx") || l.ends_with(".xlsm"))
+                    && !n.starts_with('.')
+                    && !n.starts_with("~$")
+            })
+        {
             out.push(p);
         }
     }

@@ -33,6 +33,17 @@ pub const EMBEDDED_FONT: &[u8] = include_bytes!("../assets/quire-notosanstc-subs
 /// 內嵌子集的家族名（OFL 保留名稱合規：不使用 Noto 的 Reserved Font Name）。
 pub const EMBEDDED_FONT_FAMILY: &str = "Quire Noto Sans TC";
 
+/// Word 最大字級（1638 pt，ECMA-376 §17.3.2.38）；過大／非有限值鉗到此內防 swash 溢位。
+const MAX_FONT_SIZE_PT: f32 = 1638.0;
+
+fn sanitize_font_size(size_pt: f32) -> f32 {
+    if size_pt.is_finite() {
+        size_pt.clamp(0.001, MAX_FONT_SIZE_PT)
+    } else {
+        12.0
+    }
+}
+
 /// 一個 text cluster 的 shaped 結果：`start..end` 為源文字元（UTF-8 位元組
 /// 區間），`w` 為該 cluster 的水平 advance（pt，@ size_pt）。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -119,7 +130,7 @@ pub fn shape_advances_with_punct(
     } else {
         1.0
     };
-    let size = size_pt.max(0.001);
+    let size = sanitize_font_size(size_pt);
     let font = embedded_font();
     let m = font.metrics(&[]).scale(size);
     let avg = if m.average_width > 0.0 {
@@ -138,7 +149,6 @@ pub fn shape_advances_with_punct(
         let run_scale = if cjk_run { 1.0 } else { s };
         // E1-C 卡 C：只有非 CJK run 才查覆寫表（CJK 段維持 em 方塊＝LO 真值）。
         let run_punct = if cjk_run { PUNCT_ARM_NONE } else { punct_arm };
-        let run_start = out.len();
         SHAPE_CTX.with(|ctx| {
             let mut ctx = ctx.borrow_mut();
             let mut shaper = ctx.builder(font).script(script).size(size).build();
@@ -147,7 +157,8 @@ pub fn shape_advances_with_punct(
                 let g = cluster.glyphs;
                 let src =
                     &text[rs + cluster.source.start as usize..rs + cluster.source.end as usize];
-                let w = if g.is_empty() {
+                let mut overridden = false;
+                let mut w = if g.is_empty() {
                     // 控制字元（\n 等）：0 寬、不參與斷行寬度。
                     0.0
                 } else if g.iter().all(|x| x.id == 0) {
@@ -162,23 +173,21 @@ pub fn shape_advances_with_punct(
                         if let (Some(c), None) = (it.next(), it.next()) {
                             if let Some(em) = punct_em(run_punct, c as u32) {
                                 w = em * size;
+                                overridden = true;
                             }
                         }
                     }
                     w
                 };
+                if run_scale != 1.0 && !overridden {
+                    w *= run_scale;
+                }
                 out.push(ClusterAdvance {
                     start: rs as u32 + cluster.source.start,
                     end: rs as u32 + cluster.source.end,
                     w,
                 });
             });
-            if run_scale != 1.0 {
-                // 只乘本 run 剛推入的 clusters（run_start 之後）。
-                for c in out[run_start..].iter_mut() {
-                    c.w *= run_scale;
-                }
-            }
         });
     }
 
@@ -309,9 +318,10 @@ pub struct FontMetrics {
 
 impl FontMetrics {
     pub fn new(size_pt: f32) -> Self {
-        let m = embedded_font().metrics(&[]).scale(size_pt.max(0.001));
+        let size = sanitize_font_size(size_pt);
+        let m = embedded_font().metrics(&[]).scale(size);
         Self {
-            size_pt,
+            size_pt: size,
             ascent_pt: m.ascent,
             descent_pt: m.descent,
             leading_pt: m.leading,
@@ -347,7 +357,11 @@ pub fn ink_em_ratios() -> (f32, f32) {
 /// 行框頂＝發射 y＝`caret_rect.y`＝顯示列表 `Text.y`，基線＝y＋size。
 pub fn ink_offsets_pt(size_pt: f32) -> (f32, f32) {
     let (asc_em, desc_em) = ink_em_ratios();
-    let s = size_pt.max(0.0);
+    let s = if size_pt.is_finite() {
+        size_pt.clamp(0.0, MAX_FONT_SIZE_PT)
+    } else {
+        0.0
+    };
     (s - asc_em * s, s + desc_em * s)
 }
 

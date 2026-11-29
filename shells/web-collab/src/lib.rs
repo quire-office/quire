@@ -17,6 +17,7 @@ pub struct WasmCollab {
 impl WasmCollab {
     #[wasm_bindgen(constructor)]
     pub fn new(session: u32) -> WasmCollab {
+        console_error_panic_hook::set_once();
         Self {
             inner: CollabSession::new(u64::from(session)),
         }

@@ -51,6 +51,8 @@ const LOOSE_COST: f64 = 1e7;
 const HY_PENALTY: f64 = 3_000.0;
 /// 兜底（被迫接受不可行方案）罰分：遠大於一切正常代價。
 const OVERFULL_PENALTY: f64 = 1e10;
+/// 單步在飛 state 上限：防止大量極窄或零寬可斷 atom 造成 O(N²) 退化。
+const MAX_ACTIVE_STATES: usize = 512;
 
 /// cluster 起點前綴和：`prefix(p)`（O(log n)）＝源文字 `text[..p]` 的
 /// shaped 總寬。
@@ -90,6 +92,11 @@ struct AtomW {
 
 /// 單行代價。`ragged`＝行尾不拉伸（硬斷點後/段尾末行）：deficit 免計。
 pub(crate) fn line_cost(w: f32, max_w: f32, ragged: bool, hyphen: bool) -> f64 {
+    let max_w = if max_w.is_finite() && max_w > 0.0 {
+        max_w
+    } else {
+        1.0
+    };
     let t = (max_w - w) / max_w; // ≥0 欠寬；<0 溢出
     let mut c = if t >= 0.0 {
         if ragged {
@@ -125,6 +132,11 @@ fn optimal_ranges(atoms: &[Atom], aw: &[AtomW], max_w: f32) -> Vec<(usize, usize
     if n == 0 {
         return Vec::new();
     }
+    let max_w = if max_w.is_finite() && max_w > 0.0 {
+        max_w
+    } else {
+        1.0
+    };
 
     #[derive(Clone, Copy)]
     struct St {
@@ -162,12 +174,28 @@ fn optimal_ranges(atoms: &[Atom], aw: &[AtomW], max_w: f32) -> Vec<(usize, usize
                 continue; // 爆寬：棄置（續行只會更寬，合法收行機會已永久消失）
             }
             if !forced && !last {
-                alive.push(s); // 普通斷點保留「不斷」選項（同 state，零複製）
+                // 相鄰同寬 state 支配去重（零寬可斷 run 避免 O(N²) 膨脹）：
+                // active 依 from 遞增 ⇒ w 單調非遞增，同寬者必相鄰，留 cost 小者。
+                if let Some(last_s) = alive.last_mut() {
+                    if (arena[*last_s].w - st.w).abs() <= 1e-6 {
+                        if st.cost < arena[*last_s].cost {
+                            *last_s = s;
+                        }
+                    } else {
+                        alive.push(s);
+                    }
+                } else {
+                    alive.push(s); // 普通斷點保留「不斷」選項（同 state，零複製）
+                }
             }
             let cost = st.cost + line_cost(w, max_w, forced || last, atoms[i].hyphen);
             if best.is_none_or(|(c, _)| cost < c) {
                 best = Some((cost, s));
             }
+        }
+        if alive.len() > MAX_ACTIVE_STATES {
+            let drop_n = alive.len() - MAX_ACTIVE_STATES;
+            alive.drain(..drop_n);
         }
         // 收行選項落地：至多一個新 state（from=i+1，同 from 全域最小 cost）。
         let ended = best.map(|(cost, s)| {
@@ -338,6 +366,11 @@ pub(crate) fn kp_break_lines_at(
             hard_end: true,
         }];
     }
+    let max_w = if max_w.is_finite() && max_w > 0.0 {
+        max_w
+    } else {
+        1.0
+    };
     // K7-cal：水平 advance 尺經 shaping 內部按 script 選擇性乘入
     // （Latin/通用乘、CJK 方塊不乘）；scale≡1.0＝舊行為逐位元組不變。
     // E1-C 卡 C：標點覆寫臂同徑穿過 KP（測量器帶臂＝斷行與量測同源）。
@@ -384,20 +417,24 @@ pub(crate) fn kp_break_lines_at(
     // 強制斷點：碼點 → 位元組，折到字元邊界、排序去重、剔掉段首/段尾
     // （那兩個位置不是「行內」斷點，由段落級硬斷處理），然後劈 atom。
     if !forced_cp.is_empty() {
-        let mut fb: Vec<usize> = Vec::with_capacity(forced_cp.len());
-        for &cp in forced_cp {
-            let total = text.chars().count();
-            if cp == 0 || cp >= total {
-                continue;
+        let mut cps: Vec<usize> = forced_cp.iter().copied().filter(|&cp| cp > 0).collect();
+        cps.sort_unstable();
+        cps.dedup();
+        if !cps.is_empty() {
+            let mut fb: Vec<usize> = Vec::with_capacity(cps.len());
+            let mut ci = 0usize;
+            for (idx, (b, _)) in text.char_indices().enumerate() {
+                if idx == cps[ci] {
+                    fb.push(b);
+                    ci += 1;
+                    if ci == cps.len() {
+                        break;
+                    }
+                }
             }
-            if let Some((b, _)) = text.char_indices().nth(cp) {
-                fb.push(b);
+            if !fb.is_empty() {
+                atoms = split_atoms_forced(atoms, &fb);
             }
-        }
-        fb.sort_unstable();
-        fb.dedup();
-        if !fb.is_empty() {
-            atoms = split_atoms_forced(atoms, &fb);
         }
     }
 
@@ -410,10 +447,19 @@ pub(crate) fn kp_break_lines_at(
         .collect();
     let ranges = optimal_ranges(&atoms, &aw, max_w);
 
+    let mut prev_byte = 0usize;
+    let mut running_chars = 0usize;
     ranges
         .into_iter()
         .map(|(s, e)| {
             let byte_start = atoms[s].start;
+            if byte_start >= prev_byte {
+                running_chars += text[prev_byte..byte_start].chars().count();
+            } else {
+                running_chars = text[..byte_start].chars().count();
+            }
+            prev_byte = byte_start;
+            let char_offset = running_chars;
             let raw = &text[byte_start..atoms[e].end];
             // 顯示文字：去掉行尾空白＋全部控制字元（控制字元是斷行標記）。
             let shown: String = raw
@@ -421,7 +467,6 @@ pub(crate) fn kp_break_lines_at(
                 .chars()
                 .filter(|c| !EOL_CONTROLS.contains(c))
                 .collect();
-            let char_offset = text[..byte_start].chars().count();
             LineSpan {
                 line: Line {
                     text: shown,

@@ -467,6 +467,10 @@ fn add_days_to_civil(mut y: i32, mut m: u32, mut d: u32, mut days: i64) -> (i32,
 
 /// 序列值解析為日期時間結構（設計書 §3.1 - §3.4）。
 pub fn parse_date_serial(serial: f64, date1904: bool) -> Result<ParsedDateTime, DateSerialError> {
+    if !serial.is_finite() {
+        return Err(DateSerialError::Overflow(serial));
+    }
+
     // 設計書 §3.4 邊界值：負數序列值
     if serial < 0.0 {
         return Err(DateSerialError::NegativeSerial(serial));
