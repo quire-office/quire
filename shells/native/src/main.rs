@@ -507,7 +507,12 @@ fn roundtrip(rest: &[String], usage: &str) -> ExitCode {
         eprintln!("需要 <file|dir>\n{usage}");
         return ExitCode::from(2);
     };
-    let files = match collect_docx(&PathBuf::from(&target)) {
+    let target_dir = PathBuf::from(&target);
+    if target_dir.is_dir() && out.is_some() {
+        eprintln!("--out 僅適用於單一檔案，不能與目錄目標 {target} 並用\n{usage}");
+        return ExitCode::from(2);
+    }
+    let files = match collect_docx(&target_dir) {
         Ok(f) => f,
         Err(e) => {
             eprintln!("掃描 {target} 失敗: {e}");
@@ -519,7 +524,6 @@ fn roundtrip(rest: &[String], usage: &str) -> ExitCode {
         return ExitCode::from(1);
     }
     // 隔離清單：鍵＝檔名或相對掃描根的相對路徑；命中者跳過評測、不計紅。
-    let target_dir = PathBuf::from(&target);
     let qpath = quarantine_arg.or_else(|| {
         target_dir
             .is_dir()

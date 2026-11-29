@@ -200,8 +200,9 @@ struct Planned {
     flags: u16,
     internal_attrs: u16,
     external_attrs: u32,
-    /// 保留的 extra（已剔除 zip64 欄位）與 entry comment。
-    extra_kept: Vec<u8>,
+    /// 保留的 local／central extra（各自已剔除 zip64 欄位）與 entry comment。
+    local_extra_kept: Vec<u8>,
+    central_extra_kept: Vec<u8>,
     comment_raw: Vec<u8>,
 }
 
@@ -273,6 +274,7 @@ impl ZipBundle {
         // ZIP64：任一欄位是 marker 就去讀 zip64 EOCD。
         let mut eocd64_raw = Vec::new();
         let mut eocd64_locator_raw = Vec::new();
+        let mut z64_offset: Option<usize> = None;
         if total16 == u16::MAX || cd_size16 == ZIP64_MARKER || cd_off16 == ZIP64_MARKER {
             let loc_at = eocd_at
                 .checked_sub(EOCD64_LOCATOR_LEN)
@@ -290,11 +292,22 @@ impl ZipBundle {
             if rd_u32(bytes, z64_at) != Some(SIG_EOCD64) {
                 return Err(ZipError::Corrupt("zip64 EOCD 簽名不符"));
             }
+            let off_z64_size = z64_at
+                .checked_add(4)
+                .ok_or(ZipError::Corrupt("zip64 EOCD 溢位"))?;
+            let z64_record_size =
+                rd_u64(bytes, off_z64_size).ok_or(ZipError::Corrupt("zip64 EOCD 截斷"))?;
+            if z64_record_size < (EOCD64_LEN - 12) as u64 {
+                return Err(ZipError::Corrupt("zip64 EOCD 記錄長度過短"));
+            }
+            let z64_record_len = usize::try_from(z64_record_size)
+                .map_err(|_| ZipError::Corrupt("zip64 EOCD 記錄長度溢位"))?;
             let z64_end = z64_at
-                .checked_add(EOCD64_LEN)
+                .checked_add(12)
+                .and_then(|v| v.checked_add(z64_record_len))
                 .ok_or(ZipError::Corrupt("zip64 EOCD 範圍溢位"))?;
-            if z64_end > bytes.len() {
-                return Err(ZipError::Corrupt("zip64 EOCD 越界"));
+            if z64_end > loc_at {
+                return Err(ZipError::Corrupt("zip64 EOCD 與 locator 重疊或越界"));
             }
             let off_z64_total = z64_at
                 .checked_add(32)
@@ -314,6 +327,7 @@ impl ZipBundle {
             if loc_end > bytes.len() {
                 return Err(ZipError::Corrupt("zip64 locator 越界"));
             }
+            z64_offset = Some(z64_at);
             eocd64_raw = bytes[z64_at..z64_end].to_vec();
             eocd64_locator_raw = bytes[loc_at..loc_end].to_vec();
         }
@@ -327,6 +341,9 @@ impl ZipBundle {
             .ok_or(ZipError::Corrupt("central directory 範圍溢位"))?;
         if cd_end > eocd_at {
             return Err(ZipError::Corrupt("central directory 與 EOCD 重疊"));
+        }
+        if z64_offset.is_some_and(|z64_at| z64_at < cd_end) {
+            return Err(ZipError::Corrupt("central directory 與 zip64 EOCD 重疊"));
         }
         let central_block = &bytes[cd_start..cd_end];
 
@@ -399,11 +416,7 @@ impl ZipBundle {
             }
             entries[idx].gap_raw = bytes[data_end..next_start].to_vec();
         }
-        let prefix_raw = if first_local < cd_start {
-            bytes[..first_local].to_vec()
-        } else {
-            Vec::new()
-        };
+        let prefix_raw = bytes[..first_local].to_vec();
 
         let mut bundle = ZipBundle {
             entries,
@@ -568,8 +581,8 @@ impl ZipBundle {
                     p.dos_date,
                     p.version_needed,
                     p.flags & !FLAG_DATA_DESCRIPTOR,
-                    &p.extra_kept,
-                ),
+                    &p.local_extra_kept,
+                )?,
             };
             out.extend_from_slice(&local);
             out.extend_from_slice(&p.data);
@@ -595,9 +608,9 @@ impl ZipBundle {
                     p.flags & !FLAG_DATA_DESCRIPTOR,
                     p.internal_attrs,
                     p.external_attrs,
-                    &p.extra_kept,
+                    &p.central_extra_kept,
                     &p.comment_raw,
-                ),
+                )?,
             };
             out.extend_from_slice(&rec);
         }
@@ -696,7 +709,8 @@ impl Planned {
             flags: e.flags,
             internal_attrs: e.internal_attrs,
             external_attrs: e.external_attrs,
-            extra_kept: Vec::new(),
+            local_extra_kept: Vec::new(),
+            central_extra_kept: Vec::new(),
             comment_raw: Vec::new(),
         }
     }
@@ -719,7 +733,8 @@ impl Planned {
             flags: e.flags,
             internal_attrs: e.internal_attrs,
             external_attrs: e.external_attrs,
-            extra_kept: strip_zip64_extra(local_extra_of(e)),
+            local_extra_kept: strip_zip64_extra(local_extra_of(e)),
+            central_extra_kept: strip_zip64_extra(central_extra_of(e)),
             comment_raw: central_comment_of(&e.central_raw).to_vec(),
         }
     }
@@ -741,7 +756,8 @@ impl Planned {
             flags: 0,
             internal_attrs: 0,
             external_attrs: 0o644 << 16,
-            extra_kept: Vec::new(),
+            local_extra_kept: Vec::new(),
+            central_extra_kept: Vec::new(),
             comment_raw: Vec::new(),
         }
     }
@@ -749,7 +765,7 @@ impl Planned {
     fn local_len_estimate(&self) -> usize {
         match &self.src {
             Some(e) if self.untouched => e.local_raw.len(),
-            _ => LOCAL_HEADER_LEN + self.name_raw.len() + self.extra_kept.len(),
+            _ => LOCAL_HEADER_LEN + self.name_raw.len() + self.local_extra_kept.len(),
         }
     }
 }
@@ -768,12 +784,16 @@ fn build_local_with_extra(
     version_needed: u16,
     flags: u16,
     extra0: &[u8],
-) -> Vec<u8> {
+) -> Result<Vec<u8>, ZipError> {
     let needs64 = needs_zip64(usize_field, csize, 0);
     let mut extra = extra0.to_vec();
     if needs64 {
         push_zip64_extra(&mut extra, usize_field, csize, None);
     }
+    let name_len = u16::try_from(name.len())
+        .map_err(|_| ZipError::Corrupt("local header 名稱長度超過 u16 上限"))?;
+    let extra_len = u16::try_from(extra.len())
+        .map_err(|_| ZipError::Corrupt("local header extra 長度超過 u16 上限"))?;
     let mut out = Vec::with_capacity(LOCAL_HEADER_LEN + name.len() + extra.len());
     push_u32(&mut out, SIG_LOCAL);
     push_u16(&mut out, version_needed.max(if needs64 { 45 } else { 10 }));
@@ -784,11 +804,11 @@ fn build_local_with_extra(
     push_u32(&mut out, crc);
     push_u32(&mut out, fit32(csize));
     push_u32(&mut out, fit32(usize_field));
-    push_u16(&mut out, name.len() as u16);
-    push_u16(&mut out, extra.len() as u16);
+    push_u16(&mut out, name_len);
+    push_u16(&mut out, extra_len);
     out.extend_from_slice(name);
     out.extend_from_slice(&extra);
-    out
+    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -808,12 +828,18 @@ fn build_central(
     external_attrs: u32,
     extra0: &[u8],
     comment: &[u8],
-) -> Vec<u8> {
+) -> Result<Vec<u8>, ZipError> {
     let needs64 = needs_zip64(usize_field, csize, offset);
     let mut extra = extra0.to_vec();
     if needs64 {
         push_zip64_extra(&mut extra, usize_field, csize, Some(offset));
     }
+    let name_len = u16::try_from(name.len())
+        .map_err(|_| ZipError::Corrupt("central header 名稱長度超過 u16 上限"))?;
+    let extra_len = u16::try_from(extra.len())
+        .map_err(|_| ZipError::Corrupt("central header extra 長度超過 u16 上限"))?;
+    let comment_len = u16::try_from(comment.len())
+        .map_err(|_| ZipError::Corrupt("central header comment 長度超過 u16 上限"))?;
     let mut out = Vec::with_capacity(CENTRAL_HEADER_LEN + name.len() + extra.len() + comment.len());
     push_u32(&mut out, SIG_CENTRAL);
     push_u16(&mut out, version_made_by);
@@ -825,9 +851,9 @@ fn build_central(
     push_u32(&mut out, crc);
     push_u32(&mut out, fit32(csize));
     push_u32(&mut out, fit32(usize_field));
-    push_u16(&mut out, name.len() as u16);
-    push_u16(&mut out, extra.len() as u16);
-    push_u16(&mut out, comment.len() as u16);
+    push_u16(&mut out, name_len);
+    push_u16(&mut out, extra_len);
+    push_u16(&mut out, comment_len);
     push_u16(&mut out, 0); // start disk
     push_u16(&mut out, internal_attrs);
     push_u32(&mut out, external_attrs);
@@ -835,7 +861,7 @@ fn build_central(
     out.extend_from_slice(name);
     out.extend_from_slice(&extra);
     out.extend_from_slice(comment);
-    out
+    Ok(out)
 }
 
 /// 未變動 entry 的 central record：逐位元組沿用，只把 local header 位移寫回新值
@@ -1075,10 +1101,12 @@ fn parse_central_entry(block: &[u8], pos: &mut usize) -> Result<ZipEntry, ZipErr
         || csize_field == ZIP64_MARKER as u64
         || offset_field == ZIP64_MARKER as u64
     {
+        let mut found_zip64 = false;
         for (id, data) in parse_extra_fields(extra_raw) {
             if id != XID_ZIP64 {
                 continue;
             }
+            found_zip64 = true;
             let mut i = 0usize;
             if usize_field == ZIP64_MARKER as u64 {
                 usize_field = rd_u64(&data, i).ok_or(ZipError::Corrupt("zip64 extra 截斷"))?;
@@ -1095,6 +1123,10 @@ fn parse_central_entry(block: &[u8], pos: &mut usize) -> Result<ZipEntry, ZipErr
             if offset_field == ZIP64_MARKER as u64 {
                 offset_field = rd_u64(&data, i).ok_or(ZipError::Corrupt("zip64 extra 截斷"))?;
             }
+            break;
+        }
+        if !found_zip64 {
+            return Err(ZipError::Corrupt("欄位為 zip64 marker 但缺少 zip64 extra"));
         }
     }
 
@@ -1168,6 +1200,10 @@ fn local_extra_of(e: &ZipEntry) -> &[u8] {
     &e.local_raw[start..end]
 }
 
+fn central_extra_of(e: &ZipEntry) -> &[u8] {
+    central_parts(&e.central_raw).map_or(&[], |(_, extra)| extra)
+}
+
 fn central_comment_of(raw: &[u8]) -> &[u8] {
     if raw.len() < CENTRAL_HEADER_LEN {
         return &[];
@@ -1210,7 +1246,7 @@ pub(crate) fn decode_raw(
             // 唯一防線；無限 read_to_end 正是 zip bomb 的記憶體耗盡面。
             let mut buf = Vec::new();
             DeflateDecoder::new(raw)
-                .take((cap as u64) + 1)
+                .take((cap as u64).saturating_add(1))
                 .read_to_end(&mut buf)
                 .map_err(|e| ZipError::Codec(format!("{name}: {e}")))?;
             if buf.len() > cap {

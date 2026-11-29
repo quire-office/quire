@@ -44,12 +44,12 @@ pub struct Atom {
 }
 
 /// 空白類（LB18 的 WS：空格、tab，以及 Zs——Zs 多為 BA 類，斷點在其後，
-/// 自然附著前單元並在 trim 區消化）。NBSP 是 NonBreakingGlue，**不是**空白。
+/// 自然附著前單元並在 trim 區消化）。NBSP／NNBSP（U+202F）是 NonBreakingGlue，**不是**空白。
 #[inline]
 pub(crate) fn is_ws(c: char) -> bool {
     matches!(
         c,
-        ' ' | '\t' | '\u{1680}' | '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}'
+        ' ' | '\t' | '\u{1680}' | '\u{2000}'..='\u{200A}' | '\u{205F}' | '\u{3000}'
     )
 }
 

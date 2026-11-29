@@ -77,7 +77,9 @@ fn tested_variants(dir: &Path) -> BTreeSet<String> {
         .collect();
     files.sort();
     for f in files {
-        let Ok(text) = std::fs::read_to_string(dir.join(&f)) else {
+        let path = dir.join(f);
+        println!("cargo:rerun-if-changed={}", path.display());
+        let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
         let mut in_ignored_fn = false;
@@ -98,8 +100,9 @@ fn tested_variants(dir: &Path) -> BTreeSet<String> {
                 in_ignored_fn = pending_ignore;
                 pending_ignore = false;
             }
-            for cap in t.match_indices("Mutation::") {
-                let after = &t[cap.0 + "Mutation::".len()..];
+            let code = t.split_once("//").map_or(t, |(head, _)| head);
+            for cap in code.match_indices("Mutation::") {
+                let after = &code[cap.0 + "Mutation::".len()..];
                 let word: String = after
                     .chars()
                     .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')

@@ -10,7 +10,7 @@ Most open-source document libraries parse a file into their own model and write 
 
 ## See it in three minutes
 
-**In the browser** — [quireoffice.dev/playground](https://quireoffice.dev/playground): drop in any `.docx`. Decompression, parsing, layout and painting all run in that tab as WebAssembly; the file never leaves your machine. Read-only preview today — editing is the next engine milestone.
+**In the browser** — [quireoffice.dev/playground](https://quireoffice.dev/playground): drop in any `.docx` or `.odt`. Decompression, parsing, layout and painting all run in that tab as WebAssembly; the file never leaves your machine.
 
 **From source**
 
@@ -24,11 +24,11 @@ cargo run -p quire-cli -- roundtrip corpus --check
 
 ## What is actually done, and what is not
 
-**Done** — DOCX lossless open/save (ZIP64, extra fields, comments); Knuth-Plass line breaking with UAX#14 and real font metrics; incremental pagination (p95 < 8 ms on a 500-page document); tables that slice across pages with repeated headers; headers/footers with field substitution; the full style cascade; multi-column sections (`w:cols`); revision-mark rendering (`w:ins`/`w:del`); floating images, table shading, duotone.
+**Done** — DOCX lossless open/save (ZIP64, extra fields, comments); Knuth-Plass line breaking with UAX#14 and real font metrics; incremental pagination (p95 < 8 ms on a 500-page document); tables that slice across pages with repeated headers; headers/footers with field substitution; the full style cascade; multi-column sections (`w:cols`); revision-mark rendering (`w:ins`/`w:del`); floating images, table shading, duotone. `core/engine-api` provides document editing mutations with undo/redo. `core/odf` delivers read-only ODT support (lossless container round-trip, page geometry, tables, headers/footers, and display-list rendering). `core/xlsx` shares the same lossless container (80/80 byte-identical real-world corpus round-trip across POI 40 + LibreOffice QA 40) with a read-only workbook model, cell projection (five value types over `sharedStrings`), and resolved style cascade (fonts/fills/borders/number formats). Security hardening landed through `v0.1.0-beta.13` and subsequent audits.
 
-**In progress** — the document editing API (the next engine milestone). XLSX shares the same lossless container today: `core/xlsx` round-trips its 80-file real-world corpus (POI 40 + LibreOffice QA 40) byte-identically at the container level, with a read-only workbook model, cell projection (five value types over sharedStrings) and the style cascade (fonts/fills/borders/number formats) resolved to effective styles; the formula engine is next.
+**In progress** — expanding editing mutations (table-cell edits, richer formatting) and the browser editing shell; the XLSX formula engine; the CRDT collaboration prototype (`core/crdt` and lazy-loaded `shells/web-collab`).
 
-**Planned** — ODF family, ODT first; the CRDT collaboration layer; browser editor, Tauri desktop app, self-hostable collaboration backend. No dates attached; see [quireoffice.dev/roadmap](https://quireoffice.dev/roadmap).
+**Planned** — ODF write/editing support; full browser editor, Tauri desktop app, self-hostable collaboration backend. No dates attached; see [quireoffice.dev/roadmap](https://quireoffice.dev/roadmap).
 
 **Known gaps** — visual fidelity versus LibreOffice is still converging, and complex drawing families are tracked as corpus failure clusters. Rendering is a display-list contract, not a pixel-for-pixel clone of any office suite.
 
@@ -45,13 +45,16 @@ Two boundaries are enforced by a script rather than by convention: `core/` never
 ## Repository layout
 
     core/ooxml         DOCX container + parts (lossless read/write, styles, tables)
-    core/xlsx          XLSX workbook + sheet model (same lossless container)
+    core/xlsx          XLSX workbook, cell & style model (same lossless container)
+    core/odf           ODT read-only parser, layout projection & display list
     core/layout        line breaking + pagination (incremental, budgeted)
     core/render-trait  display-list contract
-    core/crdt          collaboration adapter slot (planned)
-    core/engine-api    the single entry point the shells use
-    shells/native      CLI head (info / render / roundtrip)
-    shells/web         browser shell (wasm32-unknown-unknown)
+    core/crdt          collaboration adapter (prototype)
+    core/engine-api    the single entry point the shells use (layout, editing, undo/redo)
+    shells/native      CLI head (info / render / save / roundtrip / odt-dump / xlsx-info)
+    shells/web         browser shell (wasm32-unknown-unknown, DOCX + read-only ODT)
+    shells/web-collab  lazy-loaded CRDT collaboration wasm prototype
+    tools/             standalone utilities (corpus scrubber, line-metrics diagnostics)
     scripts/           corpus collector, LibreOffice render-lab, gate scripts
 
 Documentation lives at [docs.quireoffice.dev](https://docs.quireoffice.dev) — architecture notes, CLI reference, the render-lab workflow, and the playground guide. Brand assets (logo, lockups, banner, usage rules): [`brand/`](brand/).
