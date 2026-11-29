@@ -14,7 +14,9 @@
 //! 量測五個動作的 p50/p95（單位 ms）：
 //!   (a) SetParagraphStyle —— structural=true ⇒ 每次必觸發 rebuild_derived()
 //!   (b) undo()            —— 每次必觸發 rebuild_derived()
-//!   (c) InsertText        —— structural=false ⇒ 增量路徑（打字延遲閘門）
+//!   (c) InsertText        —— t_5b3ede03 起 structural=true ⇒ rebuild_derived()
+//!                             （改前為 `false`＝增量回填臂，p95 141｜44.4；該臂
+//!                             丟失 run 邊界＋tab 停止位 ⇒ 編輯態與重開態兩個真相）
 //!   (d) FormatTextRange   —— structural=true ⇒ rebuild_derived()
 //!   (e) 零編輯 save_docx() —— OoxmlDoc::save() 全檔 entry 比對成本
 //!
@@ -368,7 +370,7 @@ fn run_workload(label: &str, bytes: Vec<u8>, rounds: usize) -> (f64, f64) {
         t_undo.push(t.elapsed().as_secs_f64() * 1000.0);
     }
 
-    // ---- (c) InsertText（增量打字路徑）----
+    // ---- (c) InsertText（t_5b3ede03 起 structural=true ⇒ rebuild_derived）----
     let mut t_insert = Vec::with_capacity(rounds);
     for k in 0..rounds {
         let para = [para_head, para_mid, para_tail][k % 3];
@@ -446,7 +448,7 @@ fn run_workload(label: &str, bytes: Vec<u8>, rounds: usize) -> (f64, f64) {
         "  (a) SetParagraphStyle ：mean {am:.2} p50 {a50:.2} p95 {a95:.2} ms（觸發 rebuild_derived）"
     );
     println!("  (b) undo()            ：mean {bm:.2} p50 {b50:.2} p95 {b95:.2} ms（觸發 rebuild_derived）");
-    println!("  (c) InsertText        ：mean {cm:.2} p50 {c50:.2} p95 {c95:.2} ms（增量打字路徑）");
+    println!("  (c) InsertText        ：mean {cm:.2} p50 {c50:.2} p95 {c95:.2} ms（打字臂；t_5b3ede03 起 structural=true ⇒ rebuild_derived）");
     println!("  (d) FormatTextRange   ：mean {dm:.2} p50 {d50:.2} p95 {d95:.2} ms（觸發 rebuild_derived）");
     println!("  (e) 零編輯 save_docx() ：mean {em:.2} p50 {e50:.2} p95 {e95:.2} ms");
     println!(

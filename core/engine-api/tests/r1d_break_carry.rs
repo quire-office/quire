@@ -15,6 +15,13 @@
 //! 燈序列（先紅後綠口徑，比照 `r1d_slot_carry`）。**編輯點一律選 `structural=true`
 //! 的 Mutation**——`InsertText`／`InsertBreak` 走非結構增臂（不經 `rebuild_derived`，
 //! 見「附記」），在本刀的跨 derive 路徑上零貢獻：
+//!   **t_5b3ede03 現況更正（不改寫歷史，只防誤讀）**：上述前提已兩度失效——
+//!   `InsertBreak` 由 t_8f027c1b、`InsertText` 由 t_5b3ede03 相繼標上 `structural=true`
+//!   （編輯態與重開態同形為最高宣稱，回填文字不等於重投影派生層）。本卷燈序列
+//!   的編輯點選型**不需要改**（`SetParagraphStyle`／`FormatTextRange`／
+//!   `SplitParagraph` 涵蓋的三個方向仍完整），但「打字臂對跨 derive 搬運零貢獻」
+//!   這句話現在不成立：打字也走 `rebuild_derived()`，故打字臂會如實觸發刀 2 的
+//!   斷行快取搬運（髒段只有一段）。本檔考卷未對打字臂設斷言，實測全盞綠。
 //! - 燈 1（**byte 級同形主鎖**，K29 口徑）：bug65649（190 頁／15,934 段）上三個
 //!   編輯點的編輯態引擎 A 與「A.save_docx() 再 `from_docx_bytes` 整包重開」的
 //!   引擎 C 逐頁顯示列表 JSON byte-identical＋頁數相同＋存檔位元組

@@ -11,8 +11,12 @@
 # 考卷（core/engine-api/tests/r1f_insert_break_structural.rs）的燈 5 是**雙態自證**
 # 燈（正常態三軸綠＋回塞態三軸紅），故在外部回塞態下仍綠；紅由燈 1／燈 2／燈 3
 # 承接（比照 `R1_REDO_BUGGY` 口徑），本腳本另以**外部 env** 驅動一次全卷，機械重現
-# 「修前世界必紅」：回塞態燈 1／燈 2／燈 3 必紅，燈 4（反向鎖）與燈 5（雙態自證）
-# 兩態皆綠。
+# 「修前世界必紅」：回塞態燈 1／燈 2／燈 3 必紅，燈 4（打字臂派生觸發鎖，雙態自證）
+# 與燈 5（雙態自證）兩態皆綠。
+# t_5b3ede03 記帳：燈 4 原名 `lamp4_insert_text_stays_on_the_incremental_arm`
+# （t_8f027c1b 的反向鎖），該卡把 `InsertText` 也標 structural=true 後反向鎖口徑
+# 反轉，遂改名 `lamp4_insert_text_reaches_the_derived_layer` 並改雙態自證；本腳本
+# 的 grep 目標同步更新（原名已被本腳本誤染成假紅，實測 R1F_REPLAY_EXIT=1）。
 set -u
 cd "$(dirname "$0")/.."
 rc=0
@@ -44,10 +48,10 @@ for lamp in lamp2_column_tab_linewrapping_isomorphic lamp3_soft_break_reaches_th
         rc=1
     fi
 done
-if echo "$out" | grep -q "lamp4_insert_text_stays_on_the_incremental_arm \.\.\. ok"; then
-    echo "✓ 燈 4（增量臂反向鎖）回塞態仍綠（與速度軸正交，不該被本鎖牽動）"
+if echo "$out" | grep -q "lamp4_insert_text_reaches_the_derived_layer \.\.\. ok"; then
+    echo "✓ 燈 4（打字臂派生觸發鎖，雙態自證）回塞態仍綠（本鎖動 InsertBreak，不該牽動打字臂）"
 else
-    echo "✗ 燈 4 回塞態翻紅＝反向鎖被誤染（異常）"
+    echo "✗ 燈 4 回塞態翻紅＝打字臂鎖被 InsertBreak 回塞鎖誤染（異常）"
     rc=1
 fi
 unset INSERT_BREAK_STRUCTURAL_BUGGY || true
