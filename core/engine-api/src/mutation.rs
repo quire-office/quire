@@ -1895,6 +1895,17 @@ fn insert_break_structural_buggy() -> bool {
     std::env::var_os("INSERT_BREAK_STRUCTURAL_BUGGY").is_some()
 }
 
+/// t_5b3ede03 回塞鎖（比照 `INSERT_BREAK_STRUCTURAL_BUGGY` 口徑）：
+/// `INSERT_TEXT_STRUCTURAL_BUGGY=1` 把 `InsertText` 臂的 `structural` 退回
+/// 修前的 `false`——打字只走增量回填臂（`replace_paragraph_text` ＋把整段文字
+/// 塞進 `runs[0]`、其餘清空），逐字復刻「編輯態整段融成一整條 run、編號 marker
+/// 投影與懸掛縮排 x 遺失 vs 存檔重開態正確分列」缺陷形態。考卷
+/// `tests/r1d_note_carry.rs` 燈 5b 據此鑑別回紅；env 鎖零改檔，禁
+/// checkout/reset 鐵律天然滿足。按呼叫當下讀 env。
+fn insert_text_structural_buggy() -> bool {
+    std::env::var_os("INSERT_TEXT_STRUCTURAL_BUGGY").is_some()
+}
+
 /// 開標籤（非閉、非自閉合）的完整元素名（`w:fldSimple` 之類）；否則 `None`。
 fn open_tag_full_name(tag: &str) -> Option<&str> {
     if !tag.starts_with('<') || tag.starts_with("</") || tag.ends_with("/>") {
@@ -2974,6 +2985,29 @@ impl Engine {
                     cp: pos.cp + text.chars().count(),
                 };
 
+                // t_5b3ede03：`InsertText` **必須**標 structural=true（比照 t_8f027c1b
+                // 對 `InsertBreak` 的取捨）。增量臂的文字回填是「整段壓成一條 run」：
+                // `extract_para_text_from_xml` 只串接 `<w:t>` 本體（見該函式），
+                // `<w:tab/>`／`<w:br/>`／run 邊界一個都不採集，接著把整段文字塞進
+                // `runs[0]`、其餘 `runs.text.clear()`。於是**編輯態**看到的是一條融合
+                // run（tab 停止位遺失→正文直接接在記號後），**存檔重開態**才由 `derive()`
+                // 逐 run 重解析出 `tab_count`／run 邊界→正文跳到 tab 停止位。同一份文件
+                // 兩個真相，違反「顯示態與存檔態同形」核心宣稱。
+                //
+                // 卡面把病灶描述成「編號 marker 投影丟失」，實測需修正口徑（誠實記帳）：
+                // bug65649 第 1 頁該段 **無 `w:numPr`**（`3.1.` 是寫進 `<w:t>` 的字面文字，
+                // 非 `compute_markers` 的合成產物），分歧的真正來源是**run 邊界＋tab 停止位
+                // 在增量臂遺失**——與 `compute_markers` 那側的清單 marker 是兩條獨立機制
+                // （後者只在有 `w:numPr` 時發合成 marker，同樣只在 `derive()` 內落地）。
+                // 無論哪一條，修法的正當性同一：**回填文字不等於重投影派生層**，凡寫了
+                // OOXML 就必須讓 `derive()` 看過 ⇒ 標 true 走 `rebuild_derived()`。
+                // 不在增量臂手搓第二套 run/tab/marker 語意（卡面明文禁止）。
+                //
+                // 代價（記帳見 docs/r1b-perf-baseline.md 本卡章）：打字改走全量重建，
+                // (c) InsertText 這條 bench 的 p95 必然上升——這是「慢但正確」的**正當**
+                // 變動；增量打字路徑的速度是 R1-e（t_b56e399f）的軸，本卡不順手改快取。
+                let structural = !insert_text_structural_buggy();
+
                 (
                     part_name.to_string(),
                     applied,
@@ -2981,7 +3015,7 @@ impl Engine {
                     Some(pos.para),
                     Some(caret_after),
                     new_xml,
-                    false,
+                    structural,
                 )
             }
 
