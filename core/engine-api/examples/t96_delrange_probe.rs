@@ -115,12 +115,7 @@ fn isomorphism(
         }
     }
     let saved_c = c.save_docx().expect("C 存檔失敗");
-    Some((
-        diverged,
-        da.len(),
-        dc.len(),
-        saved == saved_c,
-    ))
+    Some((diverged, da.len(), dc.len(), saved == saved_c))
 }
 
 /// 一筆編輯點的完整實錄。
@@ -147,8 +142,7 @@ fn probe_edit(tag: &str, para: usize, start_cp: usize, end_cp: usize) {
     settle(&mut e);
     let relayout = Engine::relayout_calls();
 
-    let (diverged, pages_a, pages_c, save_converged) =
-        probe_edit_inner(para, start_cp, end_cp);
+    let (diverged, pages_a, pages_c, save_converged) = probe_edit_inner(para, start_cp, end_cp);
     println!(
         "[{tag}] para={para} cp={start_cp}..{end_cp} branch={branch:?} \
          pages={pages_a} vs {pages_c} relayout={relayout} save_converged={save_converged} \
@@ -230,11 +224,7 @@ fn main() {
     let d1 = display_lists(&mut a);
     let mut b = Engine::from_docx_bytes(BUG65649).expect("開檔失敗");
     let d2 = display_lists(&mut b);
-    let baseline_diverged = d1
-        .iter()
-        .zip(d2.iter())
-        .filter(|(x, y)| x != y)
-        .count();
+    let baseline_diverged = d1.iter().zip(d2.iter()).filter(|(x, y)| x != y).count();
     println!("control fresh-vs-fresh diverged pages={baseline_diverged}");
 
     println!(

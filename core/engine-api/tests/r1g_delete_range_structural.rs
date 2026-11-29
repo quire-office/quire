@@ -143,9 +143,7 @@ fn delete_range(engine: &mut Engine, para: usize, start_cp: usize, end_cp: usize
                 end: DocPos { para, cp: end_cp },
             },
         })
-        .unwrap_or_else(|e| {
-            panic!("DeleteRange para={para} cp={start_cp}..{end_cp} 失敗：{e}")
-        });
+        .unwrap_or_else(|e| panic!("DeleteRange para={para} cp={start_cp}..{end_cp} 失敗：{e}"));
     settle(engine);
 }
 
@@ -292,7 +290,12 @@ fn lamp1_replace_span_delete_isomorphic_to_reopen() {
     );
     drop(probe);
 
-    let mismatch = isomorphism_report("同段局部刪除（replace_span 分支）", para, SPAN_START, SPAN_END);
+    let mismatch = isomorphism_report(
+        "同段局部刪除（replace_span 分支）",
+        para,
+        SPAN_START,
+        SPAN_END,
+    );
     assert!(
         mismatch.is_none(),
         "燈 1（主鎖）：{}",
@@ -375,8 +378,7 @@ fn lamp3_delete_reaches_the_derived_layer_both_branches() {
             let _on = EnvFlag::set(BUGGY, "1");
             let delta = relayout_delta_for_delete(para, start, end);
             assert_eq!(
-                delta,
-                0,
+                delta, 0,
                 "燈 3（回塞鑑別／{label}）：`{BUGGY}=1` 下局部刪除應退回修前增量回填臂\
                 （零重建；實得 relayout_calls 增量＝{delta}）"
             );
