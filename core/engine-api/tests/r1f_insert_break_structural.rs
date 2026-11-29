@@ -318,8 +318,9 @@ fn lamp3_soft_break_reaches_the_derived_layer() {
 /// - 正常態：`relayout_calls()` 增量 **≥ 1**（打字確實觸 `rebuild_derived()`）；
 /// - 回塞態（本燈自持 `INSERT_TEXT_STRUCTURAL_BUGGY=1`，比照燈 5 的 `EnvFlag`
 ///   逐字還原紀律）：增量 **＝ 0**（退回修前的增量回填臂）。
+///
 /// 兩態合起來把「打字臂的 structural 旗標」鎖成有鑑別力的正鎖——原反向鎖只鎖
-/// 單向（0），反轉後任何一侧漂移都會爆紅。
+/// 單向（0），反轉後任何一側漂移都會爆紅。
 #[test]
 fn lamp4_insert_text_reaches_the_derived_layer() {
     let _g = env_guard();

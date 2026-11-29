@@ -348,3 +348,43 @@ wasm32 `check`（7 crate）／`quire-layout --bin goldens`。合併無衝突遺�
 **先於刀 3 存在**且經 `R1D_NOTE_CARRY_BUGGY=1` 回塞證明與刀 3 三處速度機構無因果路徑。
 返修卡 **t_5b3ede03**（用戶 11-29 14:03 立，assignee ow-core）為其唯一出口；本卡不投藥。
 
+
+## t_5b3ede03（InsertText 標 structural=true）——代價記帳
+
+**改動面**：`core/engine-api/src/mutation.rs` 的 `InsertText` 臂 `structural`
+`false → true`（單點，另加 `insert_text_structural_buggy()` 回塞鎖），打字臂由
+「增量回填」改走 `rebuild_derived()`。修復的是「同一份文件兩個真相」：編輯態整段
+融成一條 run（`<w:tab/>` 停止位與 run 邊界遺失）vs 存檔重開態由 `derive()` 正確分列。
+卡面口徑修正（誠實記帳）：bug65649 第 1 頁該段**無 `w:numPr`**（`3.1.` 是 `<w:t>`
+字面文字），病灶是 run 邊界＋tab 停止位在增量臂遺失，非 `compute_markers` 合成
+marker 之路徑。
+
+**bench 實測（R1B_ROUNDS=8，p95 ms；本機同機同 Builds，兩輪各跑一次）**
+
+| 項 | 修前（R1-d 收線值＝PM 對照基線） | 修後（正常態） | 修後回塞態（`INSERT_TEXT_STRUCTURAL_BUGGY=1`） |
+|---|---|---|---|
+| (c) InsertText bug65649 | **141** | **445.88** | **141.11** |
+| (c) InsertText synth503 | **44.4** | **71.56** | **45.41** |
+
+判讀（三條，不粉飾）：
+
+1. **回塞鎖逐字復刻基線**：回塞態 (c) 測得 141.11｜45.41，與 PM 記帳的收線值
+   141｜44.4 同量級同形態 ⇒ 本卡的 `structural` 旗標就是那條增量的、可分離的
+   因果變因（不是順手改了別的臂），鑑別力坐實。
+2. **修後 (c) 與其餘「觸發 rebuild_derived」各項並列同價**：bug 態
+   (a) 394.41｜(b) 367.73｜(c) 445.88｜(d) 445.51｜(f) 370.59——(c) 已與同族
+   rebuild 項齊平（略高屬字面打字觸發的註腳收斂面），不再是一條「便宜但錯」的
+   旁路。synth 態 (a) 77.42｜(b) 74.98｜(c) 71.56｜(d) 76.48 同理齊平。
+3. **打字延遲門檻（PM 卡面 `InsertText p95 < 16ms`）由本卡落地後必然不達標**：
+   bug65649 445.88ms、synth503 71.56ms。**未達標屬正當變動而非回退**——原 141｜44.4
+   的低價正是「丟失派生層重投影」換來的（錯的快）。把打字延遲壓回門檻是
+   **R1-e（t_b56e399f）** 的軸：需為增量臂補「run 邊界＋tab／br 語意的誠實重投影」
+   （或把 rebuild 收小成髒段 neighbourhood），而不是把本卡的旗標退回去。
+   本卡依卡面「寧可標 true 走慢但正確」取捨落地，代價如上開列。
+
+**零回退佐證**：`cargo test --workspace` 1197 passed／0 failed（基線一條不掉；
+淨新增＝燈 5b 由 ignore 轉永久護欄＋r1f 燈 4 口徑反轉為雙態自證，非新增計數）；
+roundtrip fixtures 22/22＋corpus 399/399 byte-identical；`check-layering.sh`／
+clippy `-D warnings`／fmt／wasm32 check／goldens 全綠；`r1d_note_carry` 正常態
+7/7（含解 ignore 的燈 5b）、`R1D_NOTE_CARRY_BUGGY=1` 回塞態燈 2 仍必紅（速度鎖
+與語意鎖正交未破壞）。回塞鑑別：`INSERT_TEXT_STRUCTURAL_BUGGY=1` ⇒ 燈 5b 必紅。
