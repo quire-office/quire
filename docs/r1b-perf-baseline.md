@@ -287,3 +287,64 @@ rebuild 帳單、投影屬 `core/ooxml` 深水區）。合成 503 頁則有實�
 -- --ignored` 實錄 `1 passed; 0 failed`（燈 4 由紅轉綠＝修復坐實）；`#[ignore]` 已解、
 燈 4 轉**永久護欄**進 `cargo test --workspace` 正常口徑（本檔 5 盞全跑）。
 
+---
+
+# R1-d 刀 3（notes 增量化）收線記帳——PM 合併態重跑（2026-11-29）
+
+**判定基準 commit**：`a2a055a`（分支 `oc/r1d-derived-incremental` 已先併入本地 main
+`b02be9a`，故本節數字＝合併態數字，非分支孤立態）。載具
+`cargo run --release -p quire-engine --example r1b_rebuild_bench`，`R1B_ROUNDS=8`，
+同機空載，PM 於 worktree 外獨立重跑（不沿用 worker 自報）。
+
+## 收線五項＋新增 (f) 數字（p95，ms；bug65649 190 頁｜synth 503 頁）
+
+| 動作 p95 | run 6（刀1＋刀2） | **刀 3 落地態（本節）** | 門檻 | 狀態 |
+|---|---|---|---|---|
+| (a) SetParagraphStyle | 735｜139 | **423｜74.7** | synth ≤50ms／bug 移交 R1-e | ❌ synth 差 1.5×（bug 不判） |
+| (b) undo() | 711｜127 | **386｜76.4** | 同上 | ❌ synth 差 1.5× |
+| (c) InsertText | 250｜99 | **141｜44.4** | ≤169ms 不劣化 | ✅（本刀零觸及增量臂；run 6 的 250 經同日晨三輪隔離重跑 161/170/178 坐實為機側雜音） |
+| (d) FormatTextRange | 549｜137 | **468｜77.7** | synth ≤50ms | ❌ synth 差 1.6× |
+| (e) 零編輯存檔 | 16.0｜0.54 | **13.3｜0.59** | <1.5s | ✅ |
+| (f) InsertBreak(Page) | —（t_8f027c1b 起新增） | **392｜75.8** | 隨 (a) 口徑 | 記帳（`structural=true` 後走 rebuild，每輪 undo 還穩態） |
+
+**刀 3 的淨效果（誠實歸因）**：synth (a) 139→74.7（**−46%**）、(b) 127→76.4（−40%）、
+(d) 137→77.7（−43%）；bug (a) 735→423（−42%）。與投藥前剖面的預測（synth `recompute_notes`
+91ms 削掉 ~2/3 ⇒ (a) ~60-70ms 級）方向一致、量級吻合。
+
+## 門檻判定：synth503 ≤50ms **未達標**（差 1.5×），殘量不在本卡四刀清單內
+
+worker 投藥前自報「50ms 門檻仍可能差一步」＝屬實，PM 重跑坐實。殘量構成（沿 post-刀2
+地形圖，扣除本刀已吃掉的 notes 後）：`project_parts`（ooxml 正典投影全量重解析）＋
+`baselines`（明文快照重建）＋投影層 `cascade`——三者正是另卡 **R1-e（t_b56e399f）** 的
+宣言範圍，不在 R1-d 卡面四刀清單內（本卡卡面「刀 4＝投影層」已於 run 3 裁示移入 R1-e）。
+
+**PM 裁示（本節即記帳憑證）**：
+1. R1-d 以**刀 1＋刀 2＋刀 3 收線結案**，synth 側 ≤50ms 門檻**連同實測殘量**一併移交
+   R1-e（R1-e 卡面原只判 bug 側 ≤50ms；synth 側「不劣化 R1-d 收線值」的下表即本節）。
+2. **不硬湊、不虛報**：不為翻轉 74→50 對 (a) 單點調參，也不讓 R1-d 再燒第 6 輪去搶
+   R1-e 的投影深水區（同檔 `core/engine-api/src/lib.rs` 熱檔，搶跑必互踩）。
+3. `R1D_NOTE_CARRY_BUGGY` 回塞鑑別由 PM 於合併態親跑（`scripts/r1d_note_carry_buggy_replay.sh`）：
+   正常態 `6 passed; 0 failed; 1 ignored`，回塞態**燈 2 `lamp2_untouched_notes_take_the_carry_path`
+   必紅**、燈 1a/1b/3/4 兩態全綠＝速度鎖與語意鎖正交，鑑別力坐實（非恆真假綠）。
+
+## R1-d 收線值（＝R1-e「synth 不劣化」的對照基線）
+
+`synth503：(a) 74.7｜(b) 76.4｜(c) 44.4｜(d) 77.7｜(e) 0.59｜(f) 75.8`
+`bug65649：(a) 423｜(b) 386｜(c) 141｜(d) 468｜(e) 13.3｜(f) 392`
+
+## 合併態閘門實錄（PM 獨立重跑，非 worker 自報）
+
+八閘全綠 `GATE_SUMMARY fail=0`：fmt／clippy `-D warnings`／`cargo test --workspace`／
+`check-layering.sh`／`roundtrip fixtures --check`／`roundtrip corpus --check`／
+wasm32 `check`（7 crate）／`quire-layout --bin goldens`。合併無衝突遺漏佐證：
+`git show a2a055a` 對兩 parent 的 fn 集合差集皆空（303 ⊇ 302／292），兩點 diff 零檔刪除，
+`main` 併入後 tree hash 與驗證態 `a2a055a^{tree}` 逐位元組相同。嚴禁 push 已遵守
+（僅入本地 main）。
+
+## 欠債移交
+
+`r1d_note_carry` 燈 5b（`lamp5b_anchor_shift_isomorphism_debt`，`#[ignore]`）＝
+`InsertText` 非結構增量臂丟失編號 marker 投影＋懸掛縮排 x（編輯態融 run vs 重開態分列），
+**先於刀 3 存在**且經 `R1D_NOTE_CARRY_BUGGY=1` 回塞證明與刀 3 三處速度機構無因果路徑。
+返修卡 **t_5b3ede03**（用戶 11-29 14:03 立，assignee ow-core）為其唯一出口；本卡不投藥。
+
