@@ -12,3 +12,4 @@ crate-type = ["cdylib", "rlib"]
 # 唯一带 collab feature 的消费者——CRDT 程式碼只進這個產物，不進主 wasm。
 quire-engine = { workspace = true, features = ["collab"] }
 wasm-bindgen = { workspace = true }
+console_error_panic_hook = { workspace = true }

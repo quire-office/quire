@@ -79,11 +79,18 @@ impl Engine {
                 self.k29d_delete_section_break(op, replay, section_id)
             }
             Mutation::ConfigureHeaderFooterSlot {
-                section_id: _,
+                section_id,
                 title_pg,
                 even_and_odd_headers,
                 slot_bind,
-            } => self.k29d_configure_hf_slot(op, replay, title_pg, even_and_odd_headers, slot_bind),
+            } => self.k29d_configure_hf_slot(
+                op,
+                replay,
+                section_id,
+                title_pg,
+                even_and_odd_headers,
+                slot_bind,
+            ),
             Mutation::InsertNote {
                 kind,
                 pos,
@@ -138,8 +145,12 @@ impl Engine {
         let mut patches = Vec::new();
         let mut lifecycle = Vec::new();
         let mut touched_parts = Vec::new();
+        let mut prev_parts: Vec<(String, Option<Vec<u8>>)> = Vec::new();
+        let prev_touched = self.touched.clone();
         for (name, bytes) in updates {
-            let old = self.doc.parts.get(&name).cloned().unwrap_or_default();
+            let prev = self.doc.parts.get(&name).cloned();
+            prev_parts.push((name.clone(), prev.clone()));
+            let old = prev.unwrap_or_default();
             patches.push(XmlReversePatch {
                 part_name: name.clone(),
                 applied_span: ByteSpan {
@@ -149,8 +160,6 @@ impl Engine {
                 original_slice: old,
             });
             self.doc.set_part(&name, bytes);
-            // touched 自動退場（Slice 1 主幹同口徑）：改完與開檔基線逐位相同 ⇒
-            // 退出白名單（淨零變動誠實回報 byte_identical，不虛報觸碰面）。
             if self.doc.parts.get(&name) == self.part_baselines.get(&name) {
                 self.touched.remove(&name);
             } else {
@@ -159,10 +168,23 @@ impl Engine {
             touched_parts.push(name);
         }
         for (name, bytes) in additions {
+            prev_parts.push((name.clone(), self.doc.parts.get(&name).cloned()));
             self.doc.set_part(&name, bytes);
             self.touched.insert(name.clone(), ());
             lifecycle.push(PartLifecycleInverse::RemoveSynthesizedPart(name.clone()));
             touched_parts.push(name);
+        }
+        if let Err(e) = self.rebuild_derived() {
+            for (name, prev) in prev_parts.into_iter().rev() {
+                match prev {
+                    Some(b) => self.doc.set_part(&name, b),
+                    None => {
+                        self.doc.remove_part(&name);
+                    }
+                }
+            }
+            self.touched = prev_touched;
+            return Err(MutationError::Engine(e.to_string()));
         }
         let entry = UndoEntry {
             tx_id: self.undo_stack.len() as u64 + 1,
@@ -176,16 +198,10 @@ impl Engine {
             reversibility: ReversibilityLevel::StrictByteReversible,
         };
         self.undo_stack.push(entry);
-        // R1-a 續（t_ba9bff8f）：同 `commit_k29c`——本行曾是**無條件**
-        // `redo_stack.clear()`，K29d（節／分節／頁首頁尾／註腳族）在
-        // `apply_mutation_inner` 開頭前置分派、`replay` 傳不進來，重放任一筆
-        // K29d 編輯即抹平整條 redo 棧。比照主幹口徑：新操作照清（iron rule 1），
-        // 重放保留剩餘棧；回塞鏡像 `R1A_UNTHREADED_BUGGY=1` 令本行無條件復辟。
+        self.trim_undo_stack();
         if !replay || r1a_unthreaded_buggy() {
             self.redo_stack.clear();
         }
-        self.rebuild_derived()
-            .map_err(|e| MutationError::Engine(e.to_string()))?;
         while !self.is_settled() {
             self.reflow_step_json();
         }
@@ -357,12 +373,21 @@ fn pt_to_twip(pt: f32) -> i64 {
 /// 同口徑）掃描全部段落 span。呼叫點全是小 part（頁首／註腳切片／測試規格文檔），
 /// O(p²) 可接受；主幹改公有迭代器屬 Slice 1 檔案，禁動故就地迴圈。
 fn para_spans(xml: &str) -> Vec<ParagraphSpan> {
-    let mut out = Vec::new();
-    let bytes = xml.as_bytes();
-    while let Ok((span, _)) = find_paragraph_span(bytes, out.len()) {
-        out.push(span);
+    crate::mutation::paragraph_spans_all(xml.as_bytes()).0
+}
+
+fn insert_children_at_start(el: &mut String, tag: &str, children: &str) {
+    if children.is_empty() {
+        return;
     }
-    out
+    let trimmed = el.trim_end();
+    if let Some(prefix) = trimmed.strip_suffix("/>") {
+        *el = format!("{prefix}>{children}</{tag}>");
+        return;
+    }
+    if let Some(gt) = el.find('>') {
+        el.replace_range(gt + 1..gt + 1, children);
+    }
 }
 
 /// 包住 `offset` 的 `<w:r>` 元素區間（同層不嵌套前提）。開標籤有兩種字面
@@ -691,11 +716,8 @@ impl Engine {
             };
             let mut sect = out[bs..be].to_string();
             strip_element_all(&mut sect, "w:type");
-            let gt = sect.find('>').expect("sectPr 必含 '>'") + 1;
-            sect.replace_range(
-                gt..gt,
-                &format!(r#"<w:type w:val="{}"/>"#, start_kind_oxml(kind)),
-            );
+            let type_xml = format!(r#"<w:type w:val="{}"/>"#, start_kind_oxml(kind));
+            insert_children_at_start(&mut sect, "w:sectPr", &type_xml);
             out.replace_range(bs..be, &sect);
         }
         self.commit_k29d(
@@ -782,6 +804,7 @@ impl Engine {
         &mut self,
         op: Mutation,
         replay: bool,
+        section_id: u32,
         title_pg: Option<bool>,
         even_odd: Option<bool>,
         slot_bind: Option<(HfKind, HfSlotKind, HfBindAction)>,
@@ -793,22 +816,35 @@ impl Engine {
         }
         let mut updates: Vec<(String, Vec<u8>)> = Vec::new();
         let mut additions: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut doc_xml: Option<String> = None;
 
-        // (1) titlePg：僅碰 word/document.xml（sectPr 旗標；col 之後 docGrid 之前）。
+        // (1) titlePg：僅碰目標 section 的 <w:sectPr>（避免影響其他節或被 slot_bind 覆蓋）。
         if let Some(enable) = title_pg {
-            let doc = part_text(self, DOC)?;
-            all_sectprs(&doc)
-                .last()
+            let mut doc = part_text(self, DOC)?;
+            let sects = all_sectprs(&doc);
+            let (sect_s, sect_e) = sects
+                .get(section_id as usize)
+                .or_else(|| sects.last())
+                .copied()
                 .ok_or_else(|| rejected("document.xml 無 <w:sectPr>，無法設定 titlePg"))?;
-            let mut out = doc;
+            let mut sect = doc[sect_s..sect_e].to_string();
             if enable {
-                if !out.contains("<w:titlePg") {
-                    insert_child_in_parent(&mut out, "w:sectPr", "<w:titlePg/>", &["<w:docGrid"])?;
+                if !sect.contains("<w:titlePg") {
+                    if sect.trim_end().ends_with("/>") {
+                        insert_children_at_start(&mut sect, "w:sectPr", "<w:titlePg/>");
+                    } else if let Some(at) = sect.find("<w:docGrid") {
+                        sect.replace_range(at..at, "<w:titlePg/>");
+                    } else if let Some(at) = sect.rfind("</w:sectPr>") {
+                        sect.replace_range(at..at, "<w:titlePg/>");
+                    } else {
+                        insert_children_at_start(&mut sect, "w:sectPr", "<w:titlePg/>");
+                    }
                 }
             } else {
-                strip_element_all(&mut out, "w:titlePg");
+                strip_element_all(&mut sect, "w:titlePg");
             }
-            updates.push((DOC.to_string(), out.into_bytes()));
+            doc.replace_range(sect_s..sect_e, &sect);
+            doc_xml = Some(doc);
         }
 
         // (2) evenAndOddHeaders：僅碰 word/settings.xml（§2.2.5）。
@@ -825,14 +861,18 @@ impl Engine {
             updates.push((SETTINGS.to_string(), settings.into_bytes()));
         }
 
-        // (3) slot 綁定：Create 才碰 .rels 與 [Content_Types].xml。
+        // (3) slot 綁定：沿用 doc_xml（與 titlePg 合併而非覆蓋）。
         if let Some((kind, slot, action)) = slot_bind {
             let elem = hf_ref_elem(kind);
             let ty = oxml_slot(slot);
-            let mut doc = part_text(self, DOC)?;
+            let mut doc = match doc_xml.take() {
+                Some(d) => d,
+                None => part_text(self, DOC)?,
+            };
             let sects = all_sectprs(&doc);
             let (sect_s, sect_e) = sects
-                .last()
+                .get(section_id as usize)
+                .or_else(|| sects.last())
                 .copied()
                 .ok_or_else(|| rejected("document.xml 無 <w:sectPr>"))?;
             let mut sect = doc[sect_s..sect_e].to_string();
@@ -860,7 +900,7 @@ impl Engine {
                     }
                     // part 本體與 rels／CT 註冊留存（誠實邊界：解除綁定 ≠ 刪 part）
                     doc.replace_range(sect_s..sect_e, &sect);
-                    updates.push((DOC.to_string(), doc.into_bytes()));
+                    doc_xml = Some(doc);
                 }
                 HfBindAction::Create => {
                     if resolve_hf_part_exact(self, kind, slot).is_ok() {
@@ -929,9 +969,12 @@ impl Engine {
                         &format!(r#"<{elem} w:type="{ty}" r:id="{rid}"/>"#),
                     );
                     doc.replace_range(sect_s..sect_e, &sect);
-                    updates.push((DOC.to_string(), doc.into_bytes()));
+                    doc_xml = Some(doc);
                 }
             }
+        }
+        if let Some(doc) = doc_xml {
+            updates.push((DOC.to_string(), doc.into_bytes()));
         }
         self.commit_k29d(op, replay, updates, additions)
     }
@@ -1015,10 +1058,11 @@ fn insert_ref_by_order(sect: &mut String, elem: &str, ty: &str, ref_xml: &str) {
     match locate_element(sect, elem, 0) {
         None => {
             // 同型群組不存在：插到 <w:pgSz 之前（ECMA：refs 在 pgSz 之前）
-            let at = locate_element(sect, "w:pgSz", 0)
-                .map(|(s, _)| s)
-                .unwrap_or_else(|| sect.find('>').unwrap() + 1);
-            sect.replace_range(at..at, ref_xml);
+            if let Some((at, _)) = locate_element(sect, "w:pgSz", 0) {
+                sect.replace_range(at..at, ref_xml);
+            } else {
+                insert_children_at_start(sect, "w:sectPr", ref_xml);
+            }
         }
         Some((gs, _)) => {
             let mut cursor = gs;
@@ -1407,25 +1451,24 @@ impl Engine {
         }
         let (ps, pe) = locate_element(&settings, pr, 0).expect("剛確保存在");
         let mut sect = settings[ps..pe].to_string();
-        strip_element_all(&mut sect, "w:numFmt");
-        strip_element_all(&mut sect, "w:numStart");
-        strip_element_all(&mut sect, "w:numRestart");
         let mut children = String::new();
         if let Some(fmt) = patch.num_fmt {
+            strip_element_all(&mut sect, "w:numFmt");
             children.push_str(&format!(r#"<w:numFmt w:val="{}"/>"#, num_fmt_oxml(fmt)));
         }
         if let Some(start) = patch.num_start {
+            strip_element_all(&mut sect, "w:numStart");
             children.push_str(&format!(r#"<w:numStart w:val="{start}"/>"#));
         }
         if let Some(restart) = patch.num_restart {
+            strip_element_all(&mut sect, "w:numRestart");
             children.push_str(&format!(
                 r#"<w:numRestart w:val="{}"/>"#,
                 restart_oxml(restart)
             ));
         }
-        // ECMA §17.11.13 子元素序：numFmt→numStart→numRestart 置于節點首。
-        let gt = sect.find('>').expect("剛定位必含 '>'") + 1;
-        sect.replace_range(gt..gt, &children);
+        // ECMA §17.11.13 子元素序：numFmt→numStart→numRestart 置於節點首（自閉合安全展開）。
+        insert_children_at_start(&mut sect, pr, &children);
         settings.replace_range(ps..pe, &sect);
         self.commit_k29d(
             op,

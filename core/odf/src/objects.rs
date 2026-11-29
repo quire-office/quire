@@ -128,14 +128,18 @@ pub fn object_refs(content_xml: &[u8]) -> Result<Vec<String>, OdfError> {
 }
 
 /// `xlink:href` → part 目錄名：去 `./` 前綴與尾斜線；`X/content.xml` 退到 `X`。
-/// 非容器內引用（含 `://`、`../`、絕對路徑）回空字串（跳過）。
+/// 非容器內引用（含 `://`、`\`、絕對路徑或任何 `..` 路徑段）回空字串（跳過）。
 fn normalize_object_href(href: &str) -> String {
     let mut s = href.trim();
-    if s.contains("://") || s.starts_with("../") || s.starts_with('/') {
-        return String::new();
-    }
-    if let Some(rest) = s.strip_prefix("./") {
+    while let Some(rest) = s.strip_prefix("./") {
         s = rest;
+    }
+    if s.contains("://")
+        || s.contains('\\')
+        || s.starts_with('/')
+        || s.split('/').any(|seg| seg == "..")
+    {
+        return String::new();
     }
     if let Some(rest) = s.strip_suffix("/content.xml") {
         s = rest;
@@ -231,14 +235,23 @@ fn chart_face(bytes: &[u8]) -> Result<Vec<String>, OdfError> {
         let table = chart_table(bytes)?;
         // 類別標籤：範圍內**字串值**儲存格（浮點值是 LO 合成刻度／日期的原料）。
         if let Some((c1, r1, c2, r2)) = meta.categories {
-            for col in c1..=c2 {
-                for row in r1..=r2 {
-                    if let Some((text, numeric)) = table.get(&(col, row)) {
-                        if !*numeric && !text.is_empty() {
-                            out.push(text.clone());
-                        }
+            let mut matched: Vec<((usize, usize), &str)> = table
+                .iter()
+                .filter_map(|(&(col, row), (text, numeric))| {
+                    if (c1..=c2).contains(&col)
+                        && (r1..=r2).contains(&row)
+                        && !*numeric
+                        && !text.is_empty()
+                    {
+                        Some(((col, row), text.as_str()))
+                    } else {
+                        None
                     }
-                }
+                })
+                .collect();
+            matched.sort_by_key(|&(coord, _)| coord);
+            for (_, text) in matched {
+                out.push(text.to_string());
             }
         }
         // 序列名：有 legend 且非圓餅圖才發（實測三態——見模組文件第 1 條）。
@@ -411,7 +424,7 @@ fn chart_table(bytes: &[u8]) -> Result<ChartCells, OdfError> {
                     col_index = 0;
                 } else if is_calc_cell(name) {
                     let repeated = repeated_count(&e);
-                    col_index += repeated;
+                    col_index = col_index.saturating_add(repeated);
                     cell_col = col_index;
                     cell_row = row_index;
                     let vt = attr_local(&e, b"value-type");
@@ -435,7 +448,7 @@ fn chart_table(bytes: &[u8]) -> Result<ChartCells, OdfError> {
                 let name = name.as_ref();
                 if in_table && is_calc_cell(name) {
                     // 自閉合空值格：只佔欄位，不入表（空文字發射面不發）。
-                    col_index += repeated_count(&e);
+                    col_index = col_index.saturating_add(repeated_count(&e));
                 }
             }
             Ok(Event::Text(e)) => {
@@ -495,7 +508,8 @@ fn parse_cell_ref(addr: &str) -> Option<(usize, usize)> {
     let mut row = String::new();
     for ch in tail.chars() {
         if ch.is_ascii_alphabetic() {
-            col = col * 26 + (ch.to_ascii_uppercase() as usize - 'A' as usize + 1);
+            let digit = (ch.to_ascii_uppercase() as usize) - ('A' as usize) + 1;
+            col = col.checked_mul(26)?.checked_add(digit)?;
         } else if ch.is_ascii_digit() {
             row.push(ch);
         }

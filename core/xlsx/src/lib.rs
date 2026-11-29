@@ -44,9 +44,10 @@ pub use styles::{
 };
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use thiserror::Error;
 
-use quire_ooxml::{Change, ZipBundle};
+use quire_ooxml::{Change, ZipBundle, MAX_ENTRY_DECOMPRESSED_SIZE, MAX_TOTAL_DECOMPRESSED_SIZE};
 
 #[derive(Error, Debug)]
 pub enum XlsxError {
@@ -66,9 +67,19 @@ impl From<quire_ooxml::ZipError> for XlsxError {
 ///
 /// 本卡不提供 `set_part`／`remove_part`——寫入面（模型改動寫回 parts）是後續
 /// 卡的事；現在提供編輯面只會誘導繞過尚未存在的模型，破壞「唯一真相」路線。
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct XlsxBundle {
     bundle: ZipBundle,
+    decoded_bytes: AtomicUsize,
+}
+
+impl Clone for XlsxBundle {
+    fn clone(&self) -> Self {
+        Self {
+            bundle: self.bundle.clone(),
+            decoded_bytes: AtomicUsize::new(self.decoded_bytes.load(Ordering::Relaxed)),
+        }
+    }
 }
 
 impl XlsxBundle {
@@ -79,7 +90,10 @@ impl XlsxBundle {
         if bundle.entry(model::CONTENT_TYPES_PART).is_none() {
             return Err(XlsxError::MissingContentTypes);
         }
-        Ok(Self { bundle })
+        Ok(Self {
+            bundle,
+            decoded_bytes: AtomicUsize::new(0),
+        })
     }
 
     /// 存回：本卡不改任何 part → changes/extras 全空 → 未觸碰 entry 逐位元組
@@ -100,9 +114,18 @@ impl XlsxBundle {
         self.bundle.file_entries().count()
     }
 
-    /// part 明文（解壓後）。缺 part → None（誠實，不虛構）。
+    /// part 明文（解壓後）。缺 part 或超過累計解壓上限 → None（誠實，不虛構）。
     pub fn part(&self, name: &str) -> Option<Vec<u8>> {
-        self.bundle.entry(name).and_then(|e| e.decoded().ok())
+        let entry = self.bundle.entry(name)?;
+        let used = self.decoded_bytes.load(Ordering::Relaxed);
+        let remaining = MAX_TOTAL_DECOMPRESSED_SIZE.saturating_sub(used);
+        let limit = MAX_ENTRY_DECOMPRESSED_SIZE.min(remaining);
+        let plain = entry.decoded_with_limit(limit).ok()?;
+        let prev = self.decoded_bytes.fetch_add(plain.len(), Ordering::Relaxed);
+        if prev.saturating_add(plain.len()) > MAX_TOTAL_DECOMPRESSED_SIZE {
+            return None;
+        }
+        Some(plain)
     }
 
     /// workbook 模型：純讀取投影（見模組頭容錯口徑）——本方法**不失敗**：

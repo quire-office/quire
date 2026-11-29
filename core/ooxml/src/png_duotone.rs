@@ -108,14 +108,14 @@ fn unfilter_line(ft: u8, line: &mut [u8], prev: &[u8], channels: usize) -> bool 
                 } else {
                     0
                 };
-                let p = b + c - a;
-                let (pa, pb, pc) = ((p - b).abs(), (p - c).abs(), (p - a).abs());
+                let p = a + b - c;
+                let (pa, pb, pc) = ((p - a).abs(), (p - b).abs(), (p - c).abs());
                 let pr = if pa <= pb && pa <= pc {
-                    b
-                } else if pb <= pc {
-                    c
-                } else {
                     a
+                } else if pb <= pc {
+                    b
+                } else {
+                    c
                 };
                 line[i] = line[i].wrapping_add(pr as u8);
             }
@@ -429,5 +429,37 @@ mod tests {
     fn rejects_non_png() {
         assert!(decode_png_rgba8(b"GIF89a junk").is_none());
         assert!(duotone_png_bytes(b"not a png at all", 0, 0xFFFFFF).is_none());
+    }
+
+    /// Paeth 濾鏡（filter 4）解碼精度：涵蓋 pr=a / pr=b / pr=c 三分支。
+    #[test]
+    fn paeth_filter_decodes_accurately() {
+        let expected: Vec<u8> = vec![
+            10, 20, 20, 255, 15, 25, 30, 255, // row 0
+            12, 100, 10, 255, 17, 105, 25, 255, // row 1
+        ];
+        // 預先依 PNG §9.4 Paeth 預測器算好的濾鏡掃描線（兩列皆 filter=4）：
+        // (1,1) R 選 b=15、G 選 a=100、B 選 c=20、A 選 a=255。
+        let raw: Vec<u8> = vec![
+            4, 10, 20, 20, 255, 5, 5, 10, 0, // row 0
+            4, 2, 80, 246, 0, 2, 5, 5, 0, // row 1
+        ];
+        let mut z = ZlibEncoder::new(Vec::new(), Compression::default());
+        z.write_all(&raw).expect("zlib write");
+        let idat = z.finish().expect("zlib finish");
+        let mut png = Vec::new();
+        png.extend_from_slice(PNG_MAGIC);
+        let mut ihdr = [0u8; 13];
+        ihdr[0..4].copy_from_slice(&2u32.to_be_bytes());
+        ihdr[4..8].copy_from_slice(&2u32.to_be_bytes());
+        ihdr[8] = 8; // bit depth
+        ihdr[9] = 6; // color type RGBA
+        write_chunk(&mut png, b"IHDR", &ihdr);
+        write_chunk(&mut png, b"IDAT", &idat);
+        write_chunk(&mut png, b"IEND", b"");
+
+        let (w, h, rgba) = decode_png_rgba8(&png).expect("Paeth PNG 解碼");
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(rgba, expected);
     }
 }

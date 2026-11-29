@@ -189,8 +189,8 @@ impl Header {
         let (l, t, r, b) = (i32_at(24)?, i32_at(28)?, i32_at(32)?, i32_at(36)?);
         // 0.01mm → pt：×72/2540（1pt = 0.3528mm = 35.278 個 0.01mm）。
         let frame_pt = [
-            (r - l) as f32 * 72.0 / 2540.0,
-            (b - t) as f32 * 72.0 / 2540.0,
+            (r as f64 - l as f64) as f32 * 72.0 / 2540.0,
+            (b as f64 - t as f64) as f32 * 72.0 / 2540.0,
         ];
         // nSize 不可信時退回規格最小檔頭 88——後續自我一致性校驗自然把關。
         let record_start = if (88..=emf.len()).contains(&n_size) {
@@ -217,14 +217,17 @@ struct Record {
 fn records(emf: &[u8], start: usize) -> Option<Vec<Record>> {
     let mut out = Vec::new();
     let mut off = start;
-    while off + 8 <= emf.len() {
+    while let Some(hdr_end) = off.checked_add(8).filter(|&end| end <= emf.len()) {
         let r#type = u32::from_le_bytes(emf[off..off + 4].try_into().ok()?);
-        let size = u32::from_le_bytes(emf[off + 4..off + 8].try_into().ok()?) as usize;
-        if size < 8 || off + size > emf.len() {
+        let size = u32::from_le_bytes(emf[off + 4..hdr_end].try_into().ok()?) as usize;
+        if size < 8 {
             break;
         }
+        let Some(next_off) = off.checked_add(size).filter(|&end| end <= emf.len()) else {
+            break;
+        };
         out.push(Record { off, r#type, size });
-        off += size;
+        off = next_off;
     }
     (!out.is_empty()).then_some(out)
 }

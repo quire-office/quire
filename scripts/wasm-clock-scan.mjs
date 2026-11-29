@@ -30,7 +30,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const CORE = path.join(ROOT, "core");
+const SCAN_ROOTS = [
+  path.join(ROOT, "core"),
+  path.join(ROOT, "shells", "web", "src"),
+  path.join(ROOT, "shells", "web-collab", "src"),
+];
 
 // 呼叫點模式：路徑寫法不敏感（std::time::Instant::now 或 import 後 Instant::now）。
 const CALL_RE =
@@ -154,10 +158,16 @@ function* walk(dir) {
 }
 
 function listLibraryFiles() {
-  if (!fs.existsSync(CORE)) return [];
-  return [...walk(CORE)]
-    .filter((p) => p.includes(`${path.sep}src${path.sep}`))
-    .sort();
+  const files = [];
+  for (const dir of SCAN_ROOTS) {
+    if (!fs.existsSync(dir)) continue;
+    for (const p of walk(dir)) {
+      if (p.includes(`${path.sep}src${path.sep}`)) {
+        files.push(p);
+      }
+    }
+  }
+  return files.sort();
 }
 
 // ---- 掃描主體：回傳違規清單 [{file, line, code}] ----

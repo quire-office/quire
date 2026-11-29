@@ -951,7 +951,7 @@ fn walk_paragraphs(content_xml: &[u8], book: &StyleBook) -> Result<OdfProjection
                     let cur = p_stack.last_mut().expect("段落堆疊非空");
                     match name {
                         b"text:s" | b"s" => {
-                            let spaces = " ".repeat(parse_space_count(&e));
+                            let spaces = " ".repeat(ws::parse_space_count(&e));
                             cur.push_explicit(&spaces, style);
                         }
                         b"text:tab" | b"tab" => cur.push_explicit("\t", style),
@@ -988,7 +988,7 @@ fn walk_paragraphs(content_xml: &[u8], book: &StyleBook) -> Result<OdfProjection
                     let cur = p_stack.last_mut().expect("段落堆疊非空");
                     match name {
                         b"text:s" | b"s" => {
-                            let spaces = " ".repeat(parse_space_count(&e));
+                            let spaces = " ".repeat(ws::parse_space_count(&e));
                             cur.push_explicit(&spaces, style);
                         }
                         b"text:tab" | b"tab" => cur.push_explicit("\t", style),
@@ -1244,15 +1244,3 @@ fn attr_text_style_name(e: &BytesStart<'_>) -> Option<String> {
     None
 }
 
-fn parse_space_count(e: &BytesStart<'_>) -> usize {
-    for attr in e.attributes().flatten() {
-        if attr.key.local_name().as_ref() == b"c" {
-            if let Ok(s) = std::str::from_utf8(&attr.value) {
-                if let Ok(n) = s.parse::<usize>() {
-                    return n;
-                }
-            }
-        }
-    }
-    1
-}
