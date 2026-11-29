@@ -339,6 +339,25 @@ fn note_theme_part(parts: &BTreeMap<String, Vec<u8>>) -> Option<&[u8]> {
     key.and_then(|k| parts.get(k)).map(Vec::as_slice)
 }
 
+/// R1-d 刀 3：節級 `notePr` 清單的**呼叫端守門**版讀取（語意＝
+/// `read_sections_note_pr`／`read_sections_endnote_pr`，但明文完全無該元素名
+/// 時免做 quick-XML 全掃直接回空清單）。
+///
+/// 守門放在呼叫端而非 ooxml 公函式內：公函式有「清單下標 == section id、
+/// 逐節一項」的公約（既有考卷釘死），空清單捷徑會破它。本檔全部消費路徑
+/// 皆 `get(id).copied().flatten()` ⇒ 空清單與全 `None` 清單逐位元組同值，
+/// 守門零語意變化（偽陽性方向＝多掃一次，保守）。bug65649 實測 document.xml
+/// （12.5MB）`footnotePr`／`endnotePr` 出現 0 次 ⇒ 兩支 19ms 全檔掃白付，
+/// 本守門把它們收成一次 memchr。
+fn sect_note_pr_gated(xml: Option<&Vec<u8>>, footnote: bool) -> Vec<Option<quire_ooxml::NotePr>> {
+    match xml {
+        None => Vec::new(),
+        Some(x) if !quire_ooxml::sections_declare_note_pr(x, footnote) => Vec::new(),
+        Some(x) if footnote => read_sections_note_pr(x.as_slice()),
+        Some(x) => quire_ooxml::read_sections_endnote_pr(x.as_slice()),
+    }
+}
+
 pub struct Engine {
     doc: OoxmlDoc,
     layout: LayoutEngine,
@@ -1779,8 +1798,8 @@ impl Engine {
             return false;
         }
         if let Some(xml) = doc.parts.get("word/document.xml") {
-            if read_sections_note_pr(xml.as_slice()) != key.sect_foot_pr
-                || quire_ooxml::read_sections_endnote_pr(xml.as_slice()) != key.sect_end_pr
+            if sect_note_pr_gated(Some(xml), true) != key.sect_foot_pr
+                || sect_note_pr_gated(Some(xml), false) != key.sect_end_pr
             {
                 return false;
             }
@@ -1813,16 +1832,7 @@ impl Engine {
         let doc = &self.doc;
         let grab = |name: &str| -> Option<Vec<u8>> { doc.parts.get(name).cloned() };
         let sect = |footnote: bool| -> Vec<Option<quire_ooxml::NotePr>> {
-            doc.parts
-                .get("word/document.xml")
-                .map(|xml| {
-                    if footnote {
-                        read_sections_note_pr(xml.as_slice())
-                    } else {
-                        quire_ooxml::read_sections_endnote_pr(xml.as_slice())
-                    }
-                })
-                .unwrap_or_default()
+            sect_note_pr_gated(doc.parts.get("word/document.xml"), footnote)
         };
         NoteCarryKey {
             anchors: self.note_anchors.clone(),
@@ -1965,12 +1975,10 @@ impl Engine {
         let settings = self.doc.notes.settings.endnote;
         // 逐節 endnotePr（與 `para_sec` 的 section id 同序：兩者皆來自
         // `scan_sections` 的邊界＋body 序，見 sectpr 模組）。無 part ⇒ 空表。
-        let sec_prs = self
-            .doc
-            .parts
-            .get("word/document.xml")
-            .map(|xml| quire_ooxml::read_sections_endnote_pr(xml))
-            .unwrap_or_default();
+        let sec_prs = sect_note_pr_gated(
+            self.doc.parts.get("word/document.xml"),
+            false, // endnote 軸
+        );
         numbering::assign(anchors, &self.para_sec, |sec| {
             let sec_pr = sec.and_then(|s| sec_prs.get(s as usize).copied().flatten());
             let pr = numbering::merge_note_pr(settings, sec_pr).unwrap_or_default();
@@ -2010,13 +2018,11 @@ impl Engine {
         }
         // settings 層（文件預設）。
         let settings_pr = self.doc.notes.settings.footnote;
-        // 節層（逐節覆寫；索引＝section id，見上）。
-        let sect_pr: Vec<Option<quire_ooxml::NotePr>> = self
-            .doc
-            .parts
-            .get("word/document.xml")
-            .map(|xml| read_sections_note_pr(xml.as_slice()))
-            .unwrap_or_default();
+        // 節層（逐節覆寫；索引＝section id，見上）。刀 3 存在性守門：明文無
+        // `footnotePr` 字串 ⇒ 全節無覆寫，空清單對本消費路徑（`get(id)`）與
+        // 全 `None` 清單同值，省一次 document.xml quick-XML 全掃。
+        let sect_pr: Vec<Option<quire_ooxml::NotePr>> =
+            sect_note_pr_gated(self.doc.parts.get("word/document.xml"), true);
         let resolve = |sec: Option<u32>| -> numbering::ResolvedNumbering {
             let section_pr = sec.and_then(|id| sect_pr.get(id as usize).copied().flatten());
             let Some(pr) = numbering::merge_note_pr(settings_pr, section_pr) else {

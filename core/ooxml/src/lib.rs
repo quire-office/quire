@@ -41,8 +41,8 @@ pub use png_duotone::duotone_png_bytes;
 pub use rels::{read_rels, resolve_relationship, Relationship};
 pub use sectpr::{
     read_even_and_odd_headers, read_sections_endnote_pr, read_sections_header_footer,
-    read_sections_note_pr, read_sections_per_paragraph, SectionGeometry, SectionHeaderFooter,
-    SectionSpec, SlotRefs,
+    read_sections_note_pr, read_sections_per_paragraph, sections_declare_note_pr, SectionGeometry,
+    SectionHeaderFooter, SectionSpec, SlotRefs,
 };
 pub use styles::{
     Align, CondShading, LineSpacing, ParaStyle, RunFonts, RunStyle, StyleTable, VertAlign,

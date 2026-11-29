@@ -315,12 +315,15 @@ pub fn read_sections_endnote_pr(xml: &[u8]) -> Vec<Option<NotePr>> {
 /// `w:endnotePr` 宣告——白掃後逐節回 `None` 等於沒掃。本檢查只找元素名
 /// 字串（`footnotePr`／`endnotePr`，`Pr` 結尾使 `w:footnote`／`w:footnoteRef`
 /// 不誤撞）：
-/// * 回 `false` ⇒ 明文無該名字串 ⇒ 全節必 `None`，而「全 `None` 清單」與
-///   「空清單」在唯一消費路徑（`sect_pr.get(id).copied().flatten()`）
-///   逐位元組同值 ⇒ 守門命中直接回空清單，語意零變化。
+/// * 回 `false` ⇒ 明文無該名字串 ⇒ 全節必 `None`。**守門不可塞進
+///   [`read_sections_note_pr`] 本身**——那會把「逐節 `None` 清單」變成空清單，
+///   違反「清單下標 == section id」這條被既有考卷釘死的公約（直接索引的
+///   未來消費者會拿到錯位）。守門的正確落點是**呼叫端**：呼叫端全部以
+///   `get(id).copied().flatten()` 取節，「空清單」與「全 `None` 清單」對它們
+///   逐位元組同值 ⇒ 回 `false` 時呼叫端直接拿空清單，語意零變化。
 /// * 回 `true` ⇒ 可能有（含偽陽性）⇒ 照舊全掃。偽陽性只多花一次全掃，
 ///   不改變任何輸出——保守方向正確。
-fn sections_declare_note_pr(xml: &[u8], footnote: bool) -> bool {
+pub fn sections_declare_note_pr(xml: &[u8], footnote: bool) -> bool {
     let needle: &str = if footnote { "footnotePr" } else { "endnotePr" };
     // 非 UTF-8 明文（理論上不該出現在 OOXML，但解析層是容錯口徑）⇒ 回 true
     // 走舊全掃，保守方向正確。UTF-8 驗證對純 ASCII 的 XML 是線性且極快
@@ -336,11 +339,10 @@ fn sections_declare_note_pr(xml: &[u8], footnote: bool) -> bool {
 /// [`read_sections_note_pr`]／[`read_sections_endnote_pr`] 共用：`footnote`
 /// 為 true 取 `w:footnotePr`，否則取 `w:endnotePr`。
 fn read_sections_note_pr_of(xml: &[u8], footnote: bool) -> Vec<Option<NotePr>> {
-    // 刀 3 存在性守門：明文無該元素名 ⇒ 全節 `None`（＝空清單同值），免
-    // 整份 document.xml 的 quick-XML 全掃。見 [`sections_declare_note_pr`]。
-    if !sections_declare_note_pr(xml, footnote) {
-        return Vec::new();
-    }
+    // R1-d 刀 3 的存在性守門**刻意不在此處**：本函式公約是「逐節一項、
+    // 清單下標 == section id」（既有考卷 `sectpr_without_note_pr_is_none`
+    // 釘死），空清單捷徑會破該公約。省掃由呼叫端走
+    // [`sections_declare_note_pr`]（呼叫端全用 `get()`，空清單與全 None 同值）。
     let scan = scan_sections(xml);
     let mut out = Vec::new();
     for (_, _, a) in &scan.boundaries {
