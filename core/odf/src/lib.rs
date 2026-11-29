@@ -193,9 +193,7 @@ impl OdfBundle {
     pub fn save(&self) -> Result<Vec<u8>, OdfError> {
         let changes: BTreeMap<String, Change> = BTreeMap::new();
         let extras: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-        self.zip
-            .serialize(&changes, &extras)
-            .map_err(OdfError::Zip)
+        self.zip.serialize(&changes, &extras).map_err(OdfError::Zip)
     }
 
     /// 與 save 相同語義之別名（對齊設計書提案命名）

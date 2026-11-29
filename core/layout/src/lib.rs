@@ -3136,17 +3136,13 @@ impl LayoutEngine {
             })
             .map(|cl| {
                 let rel_x = x_pt - p.margin_left_pt;
-                (0..cl.n)
-                    .rev()
-                    .find(|&c| rel_x >= cl.col_x[c])
-                    .unwrap_or(0) as u8
+                (0..cl.n).rev().find(|&c| rel_x >= cl.col_x[c]).unwrap_or(0) as u8
             });
         let li: Option<usize> = if p.line_bands.is_empty() {
             Some(band as usize) // 舊快照無 line_bands：退回陣標（與 caret_rect 同策）
         } else if buggy_exact {
             p.line_bands.iter().enumerate().position(|(i, &b)| {
-                b == band
-                    && target_col.is_none_or(|tc| p.lines.get(i).is_some_and(|l| l.col == tc))
+                b == band && target_col.is_none_or(|tc| p.lines.get(i).is_some_and(|l| l.col == tc))
             })
         } else if u4m_buggy {
             // U4m 回塞態＝U4f 修後的「跨度起自基線帶」判制（修本卡前的逐位元組
