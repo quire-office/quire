@@ -3126,37 +3126,94 @@ impl LayoutEngine {
         // 「跨度起自基線帶」判制（逐位元組舊態）⇒ u4m 燈 1／2／3 必紅（用戶
         // 實錄形態：基線以上 ascent 區點擊成批改判上一行／上一段）。
         let u4m_buggy = std::env::var_os("U4M_LINEBOX_BUGGY").is_some();
-        // 多欄頁（本頁存在 col > 0 的行）依點擊 x 定位目標欄；單欄頁為 None，既有路徑零變化。
-        let target_col: Option<u8> = p
-            .lines
-            .iter()
-            .find(|l| l.col > 0)
-            .and_then(|l| {
-                col_layout(&effective_section(&self.params, &self.sections, l.para_index).geo)
-            })
-            .map(|cl| {
-                let rel_x = x_pt - p.margin_left_pt;
-                (0..cl.n).rev().find(|&c| rel_x >= cl.col_x[c]).unwrap_or(0) as u8
-            });
+        // 多欄反查欄位歸屬（第二意見審查 HIGH-2 修正）：**逐行**依「該行自身所屬
+        // section」判欄，不用全頁單一 target_col。舊實作取「本頁第一條 col>0 的行」
+        // 的欄幾何算出一個頁級 target_col，再拿它濾全頁每一行 ⇒ 同頁混排「單欄
+        // section（col==0，文字橫跨全版心）」與「continuous 多欄 section」時，單欄
+        // 段落右半側被整批濾掉（點擊死區，或誤落到下方多欄的第 1 欄），並破壞
+        // `caret_at(caret_rect(pos)) == pos` 互逆契約；同頁兩個不同欄數的
+        // continuous section 亦會全部誤套首節欄寬。
+        // 現制：單欄 section 的行一律不濾（其盒面就是全版心寬，rel_x 恆在內）；
+        // 多欄 section 的行只認**自己所屬 section** 的欄起點。退化驗證：純單欄頁
+        // ⇒ 每行都不濾＝與舊 `target_col=None` 等價（既有零擾動守門不受影響）；
+        // 純單一多欄節頁 ⇒ 全頁同一把尺＝與舊制等價。僅混排頁行為改變（消死區）。
+        let rel_x = x_pt - p.margin_left_pt;
+        // 「本頁哪些 section 真的展開了多欄」＝該節在本頁存在至少一條 col>0 的行。
+        // 這是零死區前提（U4f 死區教訓／命中面只增不減）：文字還沒溢出到第二欄的
+        // 多欄檔（短文雙欄）其行全為 col==0，此時**不做欄過濾**＝與修前頁級制
+        // （該態 target_col=None）逐位元組等價，右半側空白點擊仍歸首欄該行。
+        let mut multi_col_secs: Vec<u32> = Vec::new();
+        for l in &p.lines {
+            if l.col > 0 {
+                let id = effective_section(&self.params, &self.sections, l.para_index).id;
+                if !multi_col_secs.contains(&id) {
+                    multi_col_secs.push(id);
+                }
+            }
+        }
+        // 修前鏡像回塞鎖（比照 U4F/U4M 口徑）：`U5M_MIXCOL_PAGEWIDE_BUGGY=1` ⇒
+        // 整支退回「全頁單一 target_col」判制（取本頁第一條 col>0 的行的欄幾何，
+        // 拿它濾全頁每一行）⇒ 混排頁單欄段右半側錯判如實復現（考卷燈 1／燈 2 必紅，
+        // 鑑別力證據）。正常態該鎖零成本（只在鎖開啟時多掃一次列）。
+        let pagewide_buggy = std::env::var_os("U5M_MIXCOL_PAGEWIDE_BUGGY").is_some();
+        let pagewide_tc: Option<u8> = pagewide_buggy.then_some(()).and_then(|()| {
+            p.lines
+                .iter()
+                .find(|l| l.col > 0)
+                .and_then(|l| {
+                    col_layout(&effective_section(&self.params, &self.sections, l.para_index).geo)
+                })
+                .map(|cl| (0..cl.n).rev().find(|&c| rel_x >= cl.col_x[c]).unwrap_or(0) as u8)
+        });
+        // 依 section id 快取欄幾何（同節多行共用一把尺；`effective_section` 回傳
+        // Copy 的 SectionSpec，id 相同 ⇒ geo 相同，快取安全）。
+        let mut col_cache: Option<(u32, Option<ColLayout>)> = None;
+        let mut line_in_target_col = |i: usize| -> bool {
+            if let Some(tc) = pagewide_tc {
+                // 修前鏡像臂：不問該行所屬 section，一律比對頁級 target_col。
+                return p.lines.get(i).is_some_and(|l| l.col == tc);
+            }
+            let Some(l) = p.lines.get(i) else {
+                return false; // 無行資料可判 ⇒ 跳過（不在反查臆造命中）
+            };
+            let sec = effective_section(&self.params, &self.sections, l.para_index);
+            if !multi_col_secs.contains(&sec.id) {
+                return true; // 該節本頁未展開多欄（或單欄節）⇒ 不濾欄（零死區前提）
+            }
+            if col_cache.is_none_or(|(id, _)| id != sec.id) {
+                col_cache = Some((sec.id, col_layout(&sec.geo)));
+            }
+            match col_cache.and_then(|(_, c)| c) {
+                None => true, // 單欄節：全寬盒面，不濾欄
+                Some(cl) => {
+                    let tc = (0..cl.n).rev().find(|&c| rel_x >= cl.col_x[c]).unwrap_or(0) as u8;
+                    l.col == tc
+                }
+            }
+        };
         let li: Option<usize> = if p.line_bands.is_empty() {
             Some(band as usize) // 舊快照無 line_bands：退回陣標（與 caret_rect 同策）
         } else if buggy_exact {
-            p.line_bands.iter().enumerate().position(|(i, &b)| {
-                b == band && target_col.is_none_or(|tc| p.lines.get(i).is_some_and(|l| l.col == tc))
-            })
+            p.line_bands
+                .iter()
+                .enumerate()
+                .position(|(i, &b)| b == band && line_in_target_col(i))
         } else if u4m_buggy {
             // U4m 回塞態＝U4f 修後的「跨度起自基線帶」判制（修本卡前的逐位元組
             // 舊態）⇒ u4m 燈 1／2／3 必紅（基線以上 ascent 區成批改判上一行）。
+            // 邊界紀律：以 `line_bands.len().min(lines.len())` 為界（第二意見審查
+            // 附帶項——舊寫法直接 `p.lines[i]` 在兩陣列長度不一致時會越界 panic）。
+            let n_bm = p.line_bands.len().min(p.lines.len());
             let mut hit: Option<usize> = None;
-            for (i, &b) in p.line_bands.iter().enumerate() {
-                if target_col.is_some_and(|tc| p.lines[i].col != tc) {
+            for i in 0..n_bm {
+                if !line_in_target_col(i) {
                     continue;
                 }
-                if b > band {
+                if p.line_bands[i] > band {
                     break;
                 }
                 let span = self.grid.bands_of(p.lines[i].para_index);
-                if band < b.saturating_add(span) {
+                if band < p.line_bands[i].saturating_add(span) {
                     hit = Some(i);
                     break;
                 }
@@ -3204,8 +3261,9 @@ impl LayoutEngine {
             //      佔用區間夾住，正文反查絕不吞表格帶（吞了就搶走 T4AA 格內腿的點擊）。
             //   4. 粗帶尺零擾動臂（u4f 燈 4）比的是 `pages()` 而非 `caret_at`，本制
             //      不觸碰分頁幾何 ⇒ 零擾動守門不受影響。
-            // 多欄頁兩欄同行可同帶：按陣列序取**首條**命中（與修前 `position()` 的
-            // 首條命中同調＝取左欄）；同欄內行框頂嚴格單調 ⇒ 中介帶不重疊，命中唯一。
+            // 經欄位過濾（`line_in_target_col`，逐行依自身所屬 section 判欄）後，
+            // 按陣列序取**首條**命中（與修前 `position()` 的首條命中同調）；同欄內
+            // 行框頂嚴格單調 ⇒ 中介帶不重疊，命中唯一。
             let bd = bandf;
             let n = p.line_bands.len().min(p.lines.len());
             // 本頁被表格切片／流內圖片佔用的帶區間 [起, 迄)（正文中介帶的柵欄）。
@@ -3275,7 +3333,7 @@ impl LayoutEngine {
             };
             let mut hit: Option<usize> = None;
             for i in 0..n {
-                if target_col.is_some_and(|tc| p.lines[i].col != tc) {
+                if !line_in_target_col(i) {
                     continue;
                 }
                 let b = p.line_bands[i] as f32;

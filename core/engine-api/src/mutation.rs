@@ -3893,11 +3893,57 @@ impl Engine {
                     last_outcome = Some(outcome);
                 }
                 Err(e) => {
+                    // ---- 原子回滾：撤到上限為止；任何「撤不動」都如實上報 ----
+                    // 舊實作 `let _ = self.undo();` 把 `undo()` 的失敗全部吞掉、
+                    // 仍回報原 `Err(e)`，呼叫端無從得知文件停在「部分套用」態。
+                    // 三條會破壞原子性的路徑（第二意見審查 HIGH-1，實走確認存在）：
+                    //   1. `undo()` 自身失敗（rebuild_derived／span 錯）時會把該
+                    //      entry **推回棧頂**（本檔 apply 失敗回滾路徑 L4017/L4041），
+                    //      若不 break 而固定跑 applied_count 次，會對同一筆失敗
+                    //      entry 反覆重試、殘留半回滾卻偽稱完成。→ 現制 break。
+                    //   2. 批次中途有 `Irreversible` 類 mutation（mutation_k29c.rs
+                    //      L1560）走 `undo_stack.clear()` → 回滾提前見底 `Ok(None)`。
+                    //   3. 每筆 `apply_mutation` 都呼叫 `trim_undo_stack()`（200 筆／
+                    //      128 MiB 上限）→ 長批次中途早期 entry 自**棧底**被裁除；
+                    //      本批次 entry 仍在棧頂，故仍以「次數上限」而非「棧長度
+                    //      界線」迴圈（長度界線在 trim 後會提前停、反而漏撤）。
+                    // 未撤滿即回傳明確的回滾未完成錯誤（不偽稱原子）。代價：每筆
+                    // undo 各觸發一次 rebuild_derived（快照式單次重建為後續最佳化，
+                    // 現況 apply_batch 尚無產品呼叫端，正確性優先）。
+                    let mut rolled: usize = 0;
+                    let mut stalled: Option<String> = None;
                     for _ in 0..applied_count {
-                        let _ = self.undo();
+                        match self.undo() {
+                            Ok(Some(_)) => rolled += 1,
+                            Ok(None) => {
+                                stalled = Some(
+                                    "undo 棧於回滾途中見底（Irreversible 清空？）".to_string(),
+                                );
+                                break;
+                            }
+                            Err(ue) => {
+                                stalled = Some(format!("undo 回滾自身失敗：{ue:?}"));
+                                break;
+                            }
+                        }
                     }
                     self.redo_stack = prev_redo;
-                    return Err(e);
+                    let detail = match stalled {
+                        Some(s) => format!(
+                            "批次第 {} 步失敗（{e:?}），且原子回滾未完成：{s}（已撤銷 {rolled}/{applied_count} 步，文件可能處於部分套用態）",
+                            applied_count + 1
+                        ),
+                        None if rolled < applied_count => format!(
+                            "批次第 {} 步失敗（{e:?}），但已套用的 {applied_count} 步僅撤銷 {rolled} 步，文件可能處於部分套用態",
+                            applied_count + 1
+                        ),
+                        None => String::new(),
+                    };
+                    return if detail.is_empty() {
+                        Err(e)
+                    } else {
+                        Err(MutationError::Engine(detail))
+                    };
                 }
             }
         }

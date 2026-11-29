@@ -451,6 +451,23 @@ const ALLOWED_IMAGE_MIMES = new Set([
 ]);
 const MAX_IMAGE_CACHE_ENTRIES = 128;
 const imageCache = new Map(); // dataUri -> HTMLImageElement
+// 第二意見審查 MEDIUM：單頁圖片數 > MAX_IMAGE_CACHE_ENTRIES 時，FIFO 淘汰会把
+// 「本頁正在画的圖」踢出快取 → 該圖 onload 又觸發全量 render() → 未命中再建
+// 新 Image 又踢掉別人 → 無限重繪迴圈（分頁卡死＋記憶體抖動）。三道槓桿：
+//   1. 命中即 touch（delete+set 轉 MRU）⇒ 本頁反覆取用的圖永遠排在隊尾，
+//      淘汰落在「已翻走的頁」的圖上，正常瀏覽不再誤殺當前頁圖片。
+//   2. onload 守衛：只有「仍是該 dataUri 目前快取者」的 Image 載入完成才重繪
+//      ⇒ 已被淘汰／已被換檔的殭屍 Image 不再發起 render()（斷死迴圈的根）。
+//   3. 多圖同時載入以單一根 requestAnimationFrame 合併 ⇒ 一幀最多重繪一次。
+let imageRenderPending = false;
+function scheduleRenderOnImageLoad() {
+  if (imageRenderPending) return;
+  imageRenderPending = true;
+  requestAnimationFrame(() => {
+    imageRenderPending = false;
+    if (engine) render();
+  });
+}
 
 function getCachedImage(mime, dataB64) {
   const normMime = typeof mime === "string" ? mime.trim().toLowerCase() : "";
@@ -459,14 +476,21 @@ function getCachedImage(mime, dataB64) {
   }
   const dataUri = `data:${normMime};base64,${dataB64}`;
   const cached = imageCache.get(dataUri);
-  if (cached) return cached;
+  if (cached) {
+    imageCache.delete(dataUri); // MRU：命中即搬到隊尾
+    imageCache.set(dataUri, cached);
+    return cached;
+  }
   if (imageCache.size >= MAX_IMAGE_CACHE_ENTRIES) {
     imageCache.delete(imageCache.keys().next().value);
   }
   const img = new Image();
   img.onload = () => {
     img.onload = null;
-    if (engine) render();
+    // 守衛：載入完成時若自己已不是該 dataUri 的快取者（被淘汰／已換檔），
+    // 這次載入對畫面沒有任何意義，不得再觸發 render()。
+    if (imageCache.get(dataUri) !== img) return;
+    scheduleRenderOnImageLoad();
   };
   img.onerror = () => {
     img.onload = null;
