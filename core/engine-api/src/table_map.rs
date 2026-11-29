@@ -1503,7 +1503,8 @@ pub fn build_slots(
     // 拆 `build_slots` 的「全檔查表建索引」／「逐表建輸入」／「逐表排版」三段，
     // 供增量刀選點（實錄見 docs/r1b-perf-baseline.md R1-d 章）。
     let r1d_prof = std::env::var_os("R1B_PROFILE").is_some();
-    let r1d_t0 = std::time::Instant::now();
+    // HOTFIX-R1B 鐵律：庫碼計時一律經 `r1b_now()`／`r1b_ms_since()`（wasm32 零 Instant）。
+    let r1d_t0 = crate::r1b_now();
     let mut r1d_input_ms = 0.0f64;
     let mut r1d_layout_ms = 0.0f64;
     let out: Vec<TableSlot> = tables
@@ -1511,7 +1512,8 @@ pub fn build_slots(
         .enumerate()
         .map(|(ti, bt)| {
             // K17：錨定框撐列地板（本表宿主列；回塞鎖在函數內整支關閉）。
-            let r1d_t_in = std::time::Instant::now();
+            // HOTFIX-R1B 鐵律：庫碼計時一律經 r1b_now()（wasm32 零 Instant）。
+            let r1d_t_in = crate::r1b_now();
             let mut wrap_tops: HashMap<usize, f32> = HashMap::new();
             let floors = k17_grow_floors(
                 &bt.table,
@@ -1543,7 +1545,7 @@ pub fn build_slots(
             );
             let avail_w = avail_w_for(sections, params, bt.para_start);
             if r1d_prof {
-                r1d_input_ms += r1d_t_in.elapsed().as_secs_f64() * 1000.0;
+                r1d_input_ms += crate::r1b_ms_since(r1d_t_in);
             }
             // R1-d 刀 1：未變表直接搬運既有槽（免 `layout_table`）。閘門是
             // 「本次建好的 `TableInput` ＋可用寬＋帶尺＋量測器＋深度」與槽內
@@ -1563,10 +1565,11 @@ pub fn build_slots(
                 }
                 None => {
                     crate::R1D_SLOT_BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let r1d_t2 = std::time::Instant::now();
+                    // HOTFIX-R1B 鐵律：庫碼計時一律經 r1b_now()（wasm32 零 Instant）。
+                    let r1d_t2 = crate::r1b_now();
                     let l = quire_layout::table::layout_table(&input, avail_w, line_h, &m, 0);
                     if r1d_prof {
-                        r1d_layout_ms += r1d_t2.elapsed().as_secs_f64() * 1000.0;
+                        r1d_layout_ms += crate::r1b_ms_since(r1d_t2);
                     }
                     l
                 }
@@ -1591,7 +1594,7 @@ pub fn build_slots(
         })
         .collect();
     if r1d_prof {
-        let total = r1d_t0.elapsed().as_secs_f64() * 1000.0;
+        let total = crate::r1b_ms_since(r1d_t0);
         eprintln!(
             "  [R1B·sub] slots-premap       {:8.1} ms（{} 表，全檔查表建索引）",
             total - r1d_input_ms - r1d_layout_ms,
