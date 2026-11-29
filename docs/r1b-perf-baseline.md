@@ -591,3 +591,95 @@ p95 同向下降：(a) 387.45／394.91 → 374.17／378.24。synth503 側 `hf層
 **刀 2 建議（下一輪接手者）**：把 `scan_sections` 的單趟產物在 derive 內共享
 （`read_sections_per_paragraph` 與 `read_sections_header_footer` 目前對同一份
 `document.xml` **各跑一次**全掃）。這是本卡實測到、尚未收線的最大單塊重複工。
+
+## 【刀 2 收線：派生層 section 掃描共用單趟 `Scan`】（commit `501f136`）
+
+上列刀 2 建議落地。`derive()` 對同一份 `word/document.xml`（bug65649 12.0MiB）
+原本付**兩次** quick-XML 全檔掃：`read_sections_per_paragraph`（`lib.rs` 逐段落
+section）＋`build_hf_layer` 內的 `read_sections_header_footer`（頁首頁尾宣告），
+起手直測各 19.0–19.5ms。刀法＝新增 `quire_ooxml::read_sections_pair` 一趟
+`scan_sections` 同時供出兩張表。
+
+### 等值性是構造性的，不是約定的（PM 停損線：未動公開形態）
+
+`read_sections_pair` 的兩張表**各自就是**兩支舊公函式的實身消費器——
+`read_sections_per_paragraph` 已改成 `scan_sections`＋`per_paragraph_of`、
+`read_sections_header_footer` 已改成 `scan_sections`＋`header_footer_of`（同一段
+程式碼搬移，非重寫），`pair` 只是把共用的前半段餵給同一個 `Scan`。`Scan` 全程
+只讀（消費器一律 `&Scan`＋`clone_accum`），不存在前一個消費者改壞後一個的通路。
+**公開形態零破口**：`Scan`／`Accum` 維持 private，跨 crate 只多一支回傳兩張
+**既有**公開型別清單的公函式——未觸發「需獨立設計卡」的停損條件。
+
+### 先紅後綠＋鑑別力（機械證明，非自報）
+
+`tests/r1e_sections_pair_scan.rs` 四盞燈，`scripts/r1e_sections_pair_buggy_replay.sh`
+實錄——正常態 **4/4 綠**；回塞態（`R1E_SECTIONS_PAIR_BUGGY=1` 外部 export）
+**燈 2 必紅**（`共用增量=0、舊欄增量=2`＝共用臂被撤後考卷立刻抓不到路徑），
+燈 1（byte 級同形主鎖，bug 側＋**hf 宣告側**）／燈 3（hf 必發射鎖：first slot
+落在 `pgMar/@w:header` 21.6pt＋default 表格頁首＋頁尾欄位）／燈 4（`pair` 與兩支
+舊公函式逐位元組同值，**正序＋反向**各一輪＝`Scan` 只讀的機械證據）**兩態都綠**
+＝速度鎖與正確性鎖正交，撤速度不踩語意。燈 3 是燈 2 的成對反向鎖：燈 2 只斷言
+「共用路徑被走到」，若共用臂把宣告表餓死（`decls` 空 ⇒ `build_hf_layer` 提前回
+`Default`），燈 2 照樣綠、發射卻消失——只有燈 3 抓得到。
+
+### 實測收益（同機空載：`pgrep` 零併行 cargo、load 1.04，同一支 release binary，`R1B_ROUNDS=8`，A/B 交錯兩輪）
+
+| 項（bug65649 190 頁） | 回塞態（兩趟全掃）mean | 共用態 mean | Δ mean |
+|---|---|---|---|
+| (a) SetParagraphStyle | 346.63／345.49 | 344.38／337.06 | **−6.1～−9.5ms** |
+| (b) undo() | 333.90／333.38 | 327.20／324.38 | **−6.2～−9.0ms** |
+| (c) InsertText | 372.20／372.44 | 369.19／360.03 | −3.2～−12.4ms |
+| (d) FormatTextRange | 369.81／375.67 | 366.09／363.44 | −3.7～−12.2ms |
+| (g) DeleteRange(同段) | 374.91／377.98 | 365.86／365.23 | **−9.1～−12.8ms** |
+
+同向性：五條臂**全部**變快（不是單點抖動），幅度 3–13ms 落在起手直測的
+19.0–19.5ms／趟之內——省掉一趟全掃的量級對得上，這是「那一塊被真實吃掉」的
+判準（v2 第 3 條）。p95 樣本少（rounds=8、單次抖動 ±20ms 級）故以 **mean** 判
+優劣＝刀 1 同口徑；p95 同向：(a) 365.43／375.01 → 366.31／370.35（持平偏降）、
+(b) 337.28／345.50 → 342.25／331.64（同向但抖動蓋過）、(g) 415.03／439.85 →
+404.45／397.70（降）。synth503 側 `document.xml` 僅 ~0.6MiB，省一趟 <1ms 屬噪聲
+內（(a) 66.75 vs 67.38 mean），如實記帳不吹。
+
+### 剖面旁證（`R1B_PROFILE=1`，重建態 cascade 窗）
+
+共用態 `cascade` 86.1–95.9ms vs 回塞態 104.6–118.5ms（同機同輪交錯）＝省下的
+一趟落在 `cascade` 窗內，與起手直測的單趟 19ms 量級吻合。註：`hf層` sub 窗
+**兩態都 0.2ms**，這是預期的——回塞態的第二趟發生在 `cascade` 階段的 pair 臂
+（`read_sections_header_footer` 直調），不在 `build_hf_layer` 內（那側已被餵表），
+故 `hf層` 窗不是本刀的歸因窗，正確的歸因窗是 `cascade`。
+
+### 零回退與閘門實錄（刀 2 落地態 `501f136`）
+
+- **A/B 零回退（PM 本次追加的收案必查）**：`ow_ab.py` base＝本卡 merge-base
+  `294b901` 乾淨 worktree 重建的 release `quire-cli`、head＝本卡 tip，
+  全語料 **`scanned=400 shifted=0 errors=0`**（`r1e_dao2_ab_shifted.json`）
+  ⇒ 無假跳過、無版面位移。
+- `cargo test --workspace --no-fail-fast` **1219 passed / 0 failed / 2 ignored**
+  （147 suite，`EXIT=0`；放行時基線 1215/0/2 ⇒ ＋4 盞＝本刀新考卷，一條不掉）。
+- `roundtrip fixtures --check` 22/22 byte-identical；`roundtrip corpus --check`
+  **399/399 byte-identical、失敗 0**；`check-layering.sh` 綠；
+  `clippy --workspace --all-targets -- -D warnings` 綠；`cargo fmt --all --check` 綠；
+  wasm32 check（ooxml/layout/render-trait/crdt/engine 五 crate）綠；
+  `quire-layout --bin goldens`（shaping 12／pagination 4／tables 5）綠；
+  `wasm-clock-scan.mjs` 綠（本刀新增計時一律不進 wasm 產物）。
+- 隱私鐵律：新增行 `grep -P '[\x{0400}-\x{04FF}]'` **零命中**；段落定位一律走
+  `pick_para` 的長度＋結構條件＋`pick` 結果先綁定再編輯（未用寬鬆指紋選段，
+  比照 t_960ab0f8 教訓）。
+
+### 門檻判定：bug 側 (a)(b)(d) 仍 ~330–410ms，距 ≤50ms 差 **~7×**——本卡不宣稱達標
+
+放行時基線 (a) 371.65｜(b) 357.37｜(c) 435.46｜(d) 448.63（PM comment 逐字）。
+刀 1＋刀 2 合計把每輪 rebuild 削 ~20ms（圖表白掃 ~11ms ＋ section 重複掃 ~7–10ms），
+bug 側 (a)(b)(d) 現值 **337–410ms** 量級。三塊清單經本卡實證只剩兩塊有刀可投
+（塊 1 `project_parts` 命中集合為空＝無刀；塊 2 `baselines` 標籤錯置＝無刀），
+**已投的兩刀都是剖面坐實的純重複工，削完就見底**：剩下的 300ms 級是
+`parse_document_xml` 76–82 ＋ `read_body_tables` 59–73（每次編輯必重解析 12MiB 明文，
+段落級局部重建入門成本 20ms／單段定位 9.4ms 已論證不划算）＋`recompute_notes`
+foot 87–91 ＋ `layout_build` 開檔態 263–278（重建態經 R1-d 刀 1 搬運至 6.5–7.0，
+bench 的 (a) 卻仍含收斂輪成本）。**門檻未達，誠實記帳，不硬湊、不單點調參**
+（v2 第 2／3 條）；synth503 側 (a)(b)(d) 63.9–67.6 mean 亦仍 >50ms（同為上述殘量）。
+殘量定性交 PM 另開分析卡：**bug65649 的編輯 rebuild 成本主體是「每次結構編輯
+重解析 12MiB 正典明文＋重算註腳層」，不是可搬運的重複工**——要再降一個數量級，
+需要的是投影層本身的增量化（髒區間級重解析）或註腳層與版面層的跨輪搬運，
+兩者的正確性面都比本卡已投的「純重複工消除」大一個級別，屬獨立設計卡範疇。
+
