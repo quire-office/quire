@@ -403,6 +403,29 @@ impl OoxmlDoc {
     }
 }
 
+/// R1-e 細相探針用時鐘（HOTFIX-R1B 同口徑：wasm32 無 `Instant`，恆 `None` ⇒
+/// 計時輸出 0.0；native 端恆 `Some`，計時口徑與直接呼叫 `Instant` 逐運算元相同）。
+#[inline]
+fn r1e_now() -> Option<std::time::Instant> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        None
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Some(std::time::Instant::now())
+    }
+}
+
+/// 對 `Option<Instant>` 起點取「經過毫秒」；wasm32 恆 `None` ⇒ 回 0.0。
+#[inline]
+fn r1e_ms_since(t: Option<std::time::Instant>) -> f64 {
+    match t {
+        Some(t) => t.elapsed().as_secs_f64() * 1000.0,
+        None => 0.0,
+    }
+}
+
 /// canonical 投影（`word/document.xml` → 段落／表格／註腳彙總）。
 ///
 /// R1-b：從 `parse()` 抽出的**唯一投影口徑**。開檔（`parse`，位元組進）與
@@ -423,6 +446,27 @@ pub struct DocProjection {
 /// 呼叫端原樣保留——開檔基準保真鐵律因此由「事後補 clone」升級為
 /// 「結構上不可能被污染」。
 pub fn project_parts(parts: &BTreeMap<String, Vec<u8>>) -> Result<DocProjection, OoxmlError> {
+    // R1-e 細相探針（未設 `R1B_PROFILE` 時零行為變動，口徑同 engine 側
+    // `R1bProf::sub`）。存在的理由：卡面的地形圖只到「project_parts 197ms」這一層，
+    // 而增量刀要落在那一支解析器上必須先知道內部分配。
+    // HOTFIX-R1B 鐵律：時鐘一律經 `r1e_now()`（wasm32 恆 None，構造期零 Instant）。
+    // 未設 `R1B_PROFILE` 時末個 r1e_sub! 之後累加器無可讀值＝unused 誤報來源，
+    // 故整體放行（口徑同 engine 側 `R1bProf::mark`）。
+    #![allow(unused_assignments)]
+    let r1e_prof = std::env::var_os("R1B_PROFILE").is_some();
+    let mut r1e_t = r1e_now();
+    macro_rules! r1e_sub {
+        ($label:expr) => {{
+            if r1e_prof {
+                eprintln!(
+                    "    [R1B·proj] {:<26} {:8.1} ms",
+                    $label,
+                    r1e_ms_since(r1e_t)
+                );
+            }
+            r1e_t = r1e_now();
+        }};
+    }
     let xml = parts
         .get("word/document.xml")
         .ok_or(OoxmlError::MissingDocument)?;
@@ -430,15 +474,19 @@ pub fn project_parts(parts: &BTreeMap<String, Vec<u8>>) -> Result<DocProjection,
     // （ECMA-376 §17.3.2.25——主題色優先於 `w:val` 回退值）。無 theme part
     // → 空表（呼叫端老實退回 `w:val`，既有行為不變）。
     let theme = ThemeColors::from_parts(parts);
+    r1e_sub!("theme＋theme_fonts");
     // 主題字型表（theme1.xml 的 fontScheme）：與主題色表同處取得，供
     // `w:rFonts` 的 theme 引用在解析當下查表落地（ECMA-376 §17.3.2.26）。
     // 無 theme part → 四欄全 None＝保留直接值（既有行為不變）。
     let theme_fonts = ThemeFonts::from_parts(parts);
     let paragraphs = parse_document_xml_with_fonts(xml, &theme, Some(&theme_fonts))?;
+    r1e_sub!("parse_document_xml");
     // 表格投影：純讀入（PM 補正 1——唯讀來源隔離；無損寫回路徑完全不經此處）。
     let tables = table::read_body_tables(xml);
+    r1e_sub!("read_body_tables");
     // 註腳／尾註彙總（ECMA-376 §17.11）：純讀取；缺 part／壞 XML＝空彙總。
     let notes = Notes::from_parts(parts);
+    r1e_sub!("Notes::from_parts");
     Ok(DocProjection {
         paragraphs,
         tables,

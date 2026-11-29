@@ -1289,6 +1289,14 @@ impl Engine {
         if std::env::var_os("F1_CHART_BUGGY").is_some() {
             charts.clear();
         }
+        // R1-e 標籤誠實化（未設 `R1B_PROFILE` 時零行為變動）：`baselines` mark
+        // 窗自 R1-b 起把上面的 `build_hf_layer`＋`sec_geo_all`＋
+        // `read_charts_from_parts` 計在同一窗內（bug65649 重建態實測該窗
+        // ~40ms），而 R1-d 地形圖把該窗讀成「part_baselines 15MB 明文快照
+        // 重建」——該成本在重建路徑**不存在**（`prev=Some` 回空表，見下）。
+        // 此 sub 把 hf＋charts 拆出去，`baselines` 窗還原為它宣稱測的東西
+        // （重建態 ≈0ms；開檔態仍是 `parts.clone()` 真價）。
+        prof.sub("hf+charts");
         // `part_baselines`＝**開檔時**各 part 明文快照（touched 自動退場比對
         // 基準）。重建態（`prev=Some`）由呼叫端沿用原基線，這裡不重算——
         // 15MB 級 document.xml 的全量明文克隆實測 35ms／常駐 14.6MiB（見
