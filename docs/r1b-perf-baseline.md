@@ -479,3 +479,115 @@ save_docx()，t_8f027c1b 加 (f) InsertBreak，t_5b3ede03 只改了 (c) 的標�
 - **回塞鑑別**：`scripts/delete_range_structural_buggy_replay.sh` ⇒ 燈 1＋燈 2
   必紅、燈 3／燈 4 兩態自證綠（`DELETE_RANGE_STRUCTURAL_BUGGY=1` 外部 export 態，
   實紅頁數 11／2 與修前探針逐字同值）。
+
+---
+
+# R1-e（t_b56e399f）——起手地形圖重建＋刀 1 收線記帳
+
+基線：本地 main tip `294b901`（t_960ab0f8 收線章，PM 放行 comment 逐字對上）。
+工作分支 `wt/t_b56e399f`。量測載具 `examples/r1b_rebuild_bench.rs`（未改）。
+
+## 【地形圖誠實化（PM 裁示 v2 第 2 條：先證「那一塊被真實吃掉」）】
+
+卡面三塊的來源剖面是 **post-刀2** 的舊帳（`project_parts 197｜baselines 54｜cascade 84`）。
+本卡起手不重探、先把兩處**標籤錯置**拆開（commit `4c7a65b`，`R1B_PROFILE` env-gated，
+未設時零行為變動；`cargo test --workspace` 1211/0 坐實零行為改動），實測後
+**三塊有兩塊是幻影**，且成因都是「把 A 的成本記在 B 的窗上」：
+
+| 卡面宣稱 | 實測（bug65649 重建態） | 判定 |
+|---|---|---|
+| 塊 2 `baselines 54ms`＝`part_baselines` 15MB 明文快照重建 | `baselines` **0.0ms**（`prev.is_some()` 回 `BTreeMap::new()`，重建路徑**根本不付**該克隆）；該窗自 R1-b 起把 `build_hf_layer`＋`sec_geo_all`＋`read_charts_from_parts` 記在同一窗內 | **標籤錯置**：40ms 真價属 `hf+charts`，`part_baselines` 側無刀可投（15MB 克隆 35ms 只存在於**開檔**路徑） |
+| 塊 1 `project_parts 197ms`＝「未髒 part 複用上輪投影產物；髒 part 才重投影」 | `parse_document_xml` 76–82 ＋ `read_body_tables` 59–73 ＝ **project_parts 的 100%**；`theme＋theme_fonts` 0.0 ＋ `Notes::from_parts` 0.2 | **命中集合為空**（見下）：結構編輯恆只髒 `word/document.xml`，而全部成本就長在它上面 |
+| 塊 3 投影層 cascade 84ms | `cascade` 重建態 63.8–70.7ms（`slots-premap` 11.4＋`slots-input` 9.7＋`build_slots+images` 67.6／`slots-layout` **0.0**＝刀 1 已吃大頭） | 真量，但**非本刀射程**：全部輸入 keyed on document.xml（表格槽已由 R1-d 刀 1 搬運） |
+
+### 塊 1 為什麼是空集合（實測，非推測）
+
+`examples/r1e_dirty_parts_probe.rs` 對 bench **每一條**編輯臂跑一次真實編輯、編輯前後
+逐 part **byte 級**比對（bug65649／17 parts／para=7976）：
+
+```
+(a) SetParagraphStyle    髒 part 數=1   [word/document.xml]
+(c) InsertText           髒 part 數=1   [word/document.xml]
+(d) FormatTextRange      髒 part 數=1   [word/document.xml]
+(f) InsertBreak(Page)    髒 part 數=1   [word/document.xml]
+(g) DeleteRange(同段)    髒 part 數=1   [word/document.xml]
+(b) undo()               髒 part 數=1   [word/document.xml]
+  （undo 淨空 vs 開檔）   髒 part 數=0   []        ← K29 保真鐵律的 parts 面，順帶坐實
+```
+
+⇒ 「parts 明文未髒者複用」的正當性前提，在**結構編輯**路徑上的命中集合是**空**：
+唯一髒的 part 正是承載 project_parts 100% 成本的那一個。刀 1 的「增量投影」在此
+無處施展；剩下唯一可能的架構是**段落級局部重建**（見下「未收線」）。
+
+### 段落級局部重建為什麼也不划算（同輪探針）
+
+`examples/r1e_neigh_probe.rs`：12.0MiB 明文上「**純 byte 掃描定位** `<w:p>` 起點，
+零解析」就要 **20.3ms**（定位單段起點＋段尾 **9.41ms**）。門檻是 50ms，而光是
+「找到該重解析哪一段」的入門成本就吃掉 19%，再加上段內解析＋跨段級聯／編號／
+分頁副作用的正確性風險（R1-e 卡面自己寫的「增量錯了就 whole 降級，保守全清比
+增量錯安全」）。性價比不成立，**不投**。
+
+### 探針紀律
+
+`project_parts` 細相（ooxml）與 `hf+charts`／`hf層` 拆窗（engine-api）一律走既有
+`R1B_PROFILE` env-gated 口徑；時鐘一律經 `r1e_now()`（wasm32 恆 `None`，構造期零
+`Instant`），`scripts/wasm-clock-scan.mjs` 綠。未提交任何臨時 patch。
+
+## 【刀 1 收線：圖表掃描存在性守門】（commit `49ac812`）
+
+`hf+charts` 窗 19.7–20.8ms 拆窗實測（`examples/r1e_hf_chart_probe.rs`，直測两支）：
+
+```
+read_sections_header_footer＝19.0–19.5ms（decls=15）
+scan_chart_mounts         ＝15.1–18.9ms（mounts=0）      ← 純白掃
+明文含 chart＝false（找名字串僅 2.0ms）／headerReference＝false／footerReference＝false
+```
+
+`scan_chart_mounts` 每輪 rebuild 對 12MiB `document.xml` 跑一次 quick-XML 全掃，
+而該檔 `chart` 字串出現 **0** 次、掛載 **0** 個＝**每輪白付 15–19ms**。
+
+刀法比照 **R1-d 刀 3 `sections_declare_note_pr`** 的存在性守門口徑，判準是**必要條件**
+（掛載要被採納必須先在 `graphicData/@uri` 命中圖表命名空間，而 transitional／strict
+兩常式都含 `chart` 子串 ⇒ 明文不含 `chart` ⇒ 掛載恆空 ⇒ `read_charts_from_parts`
+本就回空清單）⇒ 跳過全掃＝輸出**逐位元組同值**。守門落在**呼叫端**（同刀 3 紀律），
+偽陽性只多掃一次不改輸出。
+
+**先紅後綠＋鑑別力（機械證明，非自報）**：`tests/r1e_chart_scan_gate.rs` 四盞燈，
+`scripts/r1e_chart_gate_buggy_replay.sh` 實錄——
+
+* 正常態 **4/4 綠**。
+* 回塞態（`R1E_CHART_GATE_BUGGY=1` 外部 export）：**燈 2 必紅**
+  （`跳過增量=0、全掃增量=2`），燈 1（byte 級同形主鎖，無圖表側＋有圖表側）／
+  燈 3（圖表檔必全掃＋LO 真值刻度 `0`／`4` 必發射）／燈 4（守門前提鎖）**兩態都綠**
+  ＝速度鎖與正確性鎖正交，撤速度不踩語意。
+
+**實測收益（同機空載，同一支 release binary，`R1B_ROUNDS=8`，A/B 交錯两轮）**：
+
+| 項 | 守門關（BUGGY＝刀 1 前路徑） | 守門開 | Δ mean |
+|---|---|---|---|
+| (a) bug65649 | 364.23／365.20 | 353.37／352.95 | **−11.0～−12.3ms** |
+| (d) bug65649 | 384.43 | 375.61 | −8.8ms |
+
+（p95 因 rounds=8 樣本少、單次抖動 ±20ms 級，本表以 **mean** 判優劣＝較穩的口徑；
+p95 同向下降：(a) 387.45／394.91 → 374.17／378.24。synth503 側 `hf層`＋`hf+charts`
+合計僅 1.4–2.4ms，收益 <1ms 屬噪聲內，如實記帳不吹。）
+
+## 未收線（預算 <25% 收線，照 v2 紀律 block 續工清單）
+
+放行時對照基線（PM comment 逐字）(a) 371.65｜(b) 357.37｜(c) 435.46｜(d) 448.63。
+本卡刀 1 只把每輪 rebuild 削 ~11ms ⇒ bug 側 (a)(b)(d) 仍在 **350–450ms** 量級，
+距 ≤50ms 門檻差 **~7×**。**刀 1 不足以翻轉門檻，本卡不宣稱達標**（v2 第 2 條：
+誠實記帳＋另開分析卡，不硬湊、不單點調參）。
+
+剩餘可動的真量（bug65649 重建態，起手細相實測）：
+`parse_document_xml` 76–82 ＋ `read_body_tables` 59–73（＝project_parts 全部，
+但段落級局部重建入門成本 20ms／單段定位 9.4ms 已論證不划算）｜
+`recompute_notes` foot 51.2–67.4（`layout_entry` 已在 R1-d 刀 3 memo 化）｜
+開檔態 `slots-layout` 203.1（R1-d 刀 1 已搬運，重建態 0.0）｜
+`read_sections_header_footer` 19.0–19.5ms × **每輪 2 次全掃**（`sections` 與
+`build_hf_layer` 各掃一次同一份位元組＝**尚未收線的刀 2 目標**，共享單趟 `Scan`
+可再省 ~19ms，需先解決 `Accum` 的所有權／借用形態）。
+
+**刀 2 建議（下一輪接手者）**：把 `scan_sections` 的單趟產物在 derive 內共享
+（`read_sections_per_paragraph` 與 `read_sections_header_footer` 目前對同一份
+`document.xml` **各跑一次**全掃）。這是本卡實測到、尚未收線的最大單塊重複工。
