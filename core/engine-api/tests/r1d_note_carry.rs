@@ -284,26 +284,20 @@ fn lamp5a_anchor_shift_rebuilds() {
     );
 }
 
-/// 燈 5b（**欠債燈**，`#[ignore]`）：燈 5a 同一編輯點的 byte 級同形斷言。
+/// 燈 5b（**同形主鎖**，原欠債燈已由 t_5b3ede03 修復並解 ignore）：燈 5a 同一
+/// 編輯點的 byte 級同形斷言。
 ///
-/// **本盞不是本刀病灶——run 5 實證為先於刀 3 存在的缺陷，故依庫內欠債燈紀律
-/// 掛 `#[ignore]` 老實記帳，不自行投藥**（比照 `r1d_break_carry` 燈 4 先例：
-/// 該欠債燈後來由 t_8f027c1b 修復並解 ignore）。
-///
-/// 實錄（run 5）：編輯態與存檔重開態在第 1 頁分歧——掛號段（`3.1.` 開頭）在
-/// 編輯態被**融成一整條 run**（`"推3.1.Цена Контракта…"`，x=85.05），重開態則
-/// 正確分成 marker `"推3.1."`（x=85.05）＋正文（x=141.35，懸掛縮排）。
-/// 即「編號 marker 投影與懸掛縮排 x」在**增量打字臂**上丟失。
-///
-/// 定性的兩條鐵證（與刀 3 無關）：
-/// 1. `R1D_NOTE_CARRY_BUGGY=1`（三處速度機構全滅：搬運閘門＋段落行索引＋尺
-///    memo）⇒ 本盞**同紅**、紅點逐字相同 ⇒ 刀 3 的任何一條臂都不在因果路徑上。
-/// 2. 本分支 diff（`46e8d0c..HEAD`）對增量打字臂的關鍵字 `replace_paragraph_text`
-///    ／`compute_markers` **零命中**（實測 `git diff | grep -c` ＝ 0）。
-///    ⇒ 病灶在 `apply_mutation` 非結構臂的「文字回填＋編號 marker 重投影」面
-///    （`mutation.rs` 屬本卡禁區，未動一字）。已開單交 PM 路由，修復後解 ignore。
+/// 欠債史（比照 `r1d_break_carry` 燈 4 由 t_8f027c1b 收案的先例）：run 5 實錄
+/// 編輯態與存檔重開態在第 1 頁分歧——掛號段（`3.1.` 開頭）在編輯態被**融成
+/// 一整條 run**（`"推3.1.Цена Контракта…"`，x=85.05），重開態則正確分成
+/// `"推3.1."`（x=85.05）＋正文（x=141.35，tab 停止位）。修復（t_5b3ede03）：
+/// `InsertText` 臂 `structural` 標 true——打字改觸 `rebuild_derived()`，run 邊界
+/// 與 `<w:tab/>` 停止位由 `derive()` 統一重投影。實測修正口徑：該段**無
+/// `w:numPr`**，`3.1.` 是 `<w:t>` 字面文字，病灶是 run 邊界＋tab 停止位在增量臂
+/// 遺失（`extract_para_text_from_xml` 只串 `<w:t>`），非 `compute_markers` 合成
+/// marker 之路徑（詳 `mutation.rs` 投藥點註解）。鑑別回塞：
+/// `INSERT_TEXT_STRUCTURAL_BUGGY=1` 把旗標退回 false ⇒ 本盞必紅。
 #[test]
-#[ignore = "欠債燈：InsertText 增量臂丟失編號 marker 投影＋懸掛縮排 x（先於刀 3 存在，非本刀病灶；見文件注）"]
 fn lamp5b_anchor_shift_isomorphism_debt() {
     let probe = Engine::from_docx_bytes(BUG65649).expect("開檔失敗");
     let para = *probe

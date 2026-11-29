@@ -41,9 +41,12 @@
 //! - 燈 3（**派生觸發探針鎖**）：軟換行後編輯態 `paragraph_text` 必須含換行碼點
 //!   `\n`——該碼點只由 `derive()` 重解析 parts 產生，故本盞是「重建確實發生」的
 //!   直接證據（排除「同形只是因為兩邊都沒跑」的恆真假綠）。**修前必紅（恆 false）**。
-//! - 燈 4（**增量臂零牽動反向鎖**）：`InsertText` 仍走非結構增量臂——探針
-//!   `Engine::relayout_calls()` 增量必須恆 0（本卡只動 `InsertBreak` 臂的旗標，
-//!   不得把打字路徑一併拖進全量重建）。修前修後皆綠＝防修復過度的方向基準鎖。
+//! - 燈 4（**打字臂派生觸發鎖**，原「增量臂零牽動反向鎖」）：原口徑是 t_8f027c1b 的
+//!   防修復過度鎖——`InsertText` 不得被牽動進全量重建（relayout 增量恆 0）。該反向鎖
+//!   已由 **t_5b3ede03 反轉**：該卡坐實打字增量臂只串 `<w:t>`（丟 tab 停止位／run
+//!   邊界）⇒ 編輯態與重開態兩個真相，故 `InsertText` 標 structural=true 是**必修**。
+//!   本盞遂改為雙態自證：正常態 relayout 增量 **≥ 1**（打字必觸 `rebuild_derived()`），
+//!   `INSERT_TEXT_STRUCTURAL_BUGGY=1` 回塞態增量 **＝ 0**（退回修前增量回填臂）。
 //! - 燈 5（回塞鑑別 `INSERT_BREAK_STRUCTURAL_BUGGY=1`）：**雙態自證**——先把
 //!   外部回塞鎖暫存（`EnvFlag::unset`）判正常態三軸必綠，再置位判三軸必紅（逐字
 //!   復刻修前世界）。故本燈在正常態與外部回塞態**都綠**（紅由燈 1–燈 3 承接），
@@ -299,35 +302,77 @@ fn lamp3_soft_break_reaches_the_derived_layer() {
 }
 
 // ---------------------------------------------------------------------------
-// 燈 4：增量臂零牽動反向鎖（修前修後皆綠＝防修復過度）
+// 燈 4：打字臂派生觸發鎖（原「增量臂零牽動反向鎖」，t_5b3ede03 改口徑）
 // ---------------------------------------------------------------------------
 
+/// 本盞原本是 t_8f027c1b 的**反向鎖**：「本卡只動 `InsertBreak` 臂的旗標，
+/// `InsertText` 不得被牽動進全量重建」⇒ 修前修後皆綠（防修復過度）。
+///
+/// **口徑已由 t_5b3ede03 反轉**（誠實記帳，不改寫歷史）：該卡坐實 `InsertText`
+/// 增量臂的文字回填只串 `<w:t>`（`extract_para_text_from_xml`），`<w:tab/>`／
+/// `<w:br/>`／run 邊界全不採集，並把整段文字塞進 `runs[0]`——編輯態融成一條
+/// run、存檔重開態才由 `derive()` 逐 run 重解析 ⇒ 同一份文件兩個真相。修法
+/// 正是把打字臂也標 `structural=true`（卡面預授權的「慢但正確」取捨）。
+///
+/// 於是本盞從「不得進重建」反轉為**「必須進重建」**：
+/// - 正常態：`relayout_calls()` 增量 **≥ 1**（打字確實觸 `rebuild_derived()`）；
+/// - 回塞態（本燈自持 `INSERT_TEXT_STRUCTURAL_BUGGY=1`，比照燈 5 的 `EnvFlag`
+///   逐字還原紀律）：增量 **＝ 0**（退回修前的增量回填臂）。
+/// 兩態合起來把「打字臂的 structural 旗標」鎖成有鑑別力的正鎖——原反向鎖只鎖
+/// 單向（0），反轉後任何一侧漂移都會爆紅。
 #[test]
-fn lamp4_insert_text_stays_on_the_incremental_arm() {
+fn lamp4_insert_text_reaches_the_derived_layer() {
     let _g = env_guard();
     let mut probe = Engine::from_docx_bytes(BUG65649).expect("開檔失敗");
     settle(&mut probe);
     let para = long_para_far_from_tables(&probe);
     drop(probe);
 
-    let mut e = Engine::from_docx_bytes(BUG65649).expect("開檔失敗");
-    settle(&mut e);
-    Engine::reset_relayout_calls();
-    e.apply_mutation(Mutation::InsertText {
-        target: SubDocTarget::Body,
-        pos: DocPos { para, cp: 5 },
-        text: "字".to_string(),
-        style_override: None,
-    })
-    .expect("InsertText 失敗");
-    settle(&mut e);
-    assert_eq!(
-        Engine::relayout_calls(),
-        0,
-        "燈 4（反向鎖）：`InsertText` 走非結構增量臂，不得因本卡被牽動進全量重建路徑\
-         （relayout_calls 增量＝{}）",
-        Engine::relayout_calls()
-    );
+    // 正常態：打字必觸派生層重建。
+    {
+        let _off = EnvFlag::unset("INSERT_TEXT_STRUCTURAL_BUGGY");
+        let mut e = Engine::from_docx_bytes(BUG65649).expect("開檔失敗");
+        settle(&mut e);
+        Engine::reset_relayout_calls();
+        e.apply_mutation(Mutation::InsertText {
+            target: SubDocTarget::Body,
+            pos: DocPos { para, cp: 5 },
+            text: "字".to_string(),
+            style_override: None,
+        })
+        .expect("InsertText 失敗");
+        settle(&mut e);
+        assert!(
+            Engine::relayout_calls() >= 1,
+            "燈 4（派生觸發鎖）：`InsertText` 已標 structural=true，打字必須觸 \
+            `rebuild_derived()` 讓 `derive()` 重投影 run 邊界與 tab 停止位\
+            （relayout_calls 增量＝{}，＝打字臂退回增量回填 ⇒ t_5b3ede03 修復回退）",
+            Engine::relayout_calls()
+        );
+    }
+
+    // 回塞態：旗標退回 false ⇒ 增量回填臂，重建歸零（證明上面那條測的就是本旗標）。
+    {
+        let _on = EnvFlag::set("INSERT_TEXT_STRUCTURAL_BUGGY", "1");
+        let mut e = Engine::from_docx_bytes(BUG65649).expect("開檔失敗");
+        settle(&mut e);
+        Engine::reset_relayout_calls();
+        e.apply_mutation(Mutation::InsertText {
+            target: SubDocTarget::Body,
+            pos: DocPos { para, cp: 5 },
+            text: "字".to_string(),
+            style_override: None,
+        })
+        .expect("InsertText 失敗");
+        settle(&mut e);
+        assert_eq!(
+            Engine::relayout_calls(),
+            0,
+            "燈 4（回塞鑑別）：`INSERT_TEXT_STRUCTURAL_BUGGY=1` 下打字應退回修前\
+            增量回填臂（零重建；實得 relayout_calls 增量＝{}）",
+            Engine::relayout_calls()
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

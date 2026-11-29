@@ -8,8 +8,11 @@
 #           「同表跳過 update_params」；尾註檔另有定案快速徑。
 #   回塞態：applied 刷回空表起步＋跳過定案快速徑＝舊行為（零變動也無條件
 #           清斷行快取整篇重排）。
-# 考卷 core/engine-api/tests/r1b_note_seed.rs 在進程內**不設 env**（紀律），
-# 回塞態由本腳本在外部 export：燈 1（零變動編輯 relayout 增量必須 0）必紅。
+# 考卷 core/engine-api/tests/r1b_note_seed.rs 對**本鎖（R1B_NOTE_SEED_BUGGY）**在
+# 進程內不設 env（紀律），回塞態由本腳本在外部 export：燈 1（零變動編輯 relayout
+# 增量必須 0）必紅。t_5b3ede03 起燈 1 另在進程內暫置**另一個**新鎖
+# `INSERT_TEXT_STRUCTURAL_BUGGY`（把打字臂暫回增量回填態，根因 2 的可觀察量只在那條
+# 臂上存在）——那把鎖由考卷自持並逐字還原，不影響本腳本對 R1B_NOTE_SEED_BUGGY 的鑑別。
 set -u
 cd "$(dirname "$0")/.."
 
