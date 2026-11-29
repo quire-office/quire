@@ -1007,6 +1007,13 @@ impl AnchorLineIndex {
 
 /// [`anchor_mark`] 的內部實身：`idx`＝刀 3 段落行索引（`None`＝走
 /// [`find_anchor_line`] 全掃舊口徑——外部呼叫端與既有考卷零變動）。
+// `too_many_arguments`（8 參）正當化：`anchor_mark`（pub，7 參）與本器刻意保持
+// **逐欄同形**——同形是「記號規則只有一份實作」（PM 契約：註腳／尾註記號逐位元組
+// 相同）這條可證性的載體；第 8 參 `idx` 是 R1-d 刀 3 的速度臂（段落行索引），
+// `None`＝舊全掃口徑、語意零變更。改結構體承載需連動 pub API `anchor_mark` 與
+// 全庫呼叫端，得來無利的擾動；依本庫慣例（layout `pack_run`／`attach_floating_images`
+// ／`with_breaks_grid_carry` 同款 allow）就地正當化。
+#[allow(clippy::too_many_arguments)]
 fn anchor_mark_inner(
     pages: &[quire_layout::Page],
     idx: Option<&AnchorLineIndex>,

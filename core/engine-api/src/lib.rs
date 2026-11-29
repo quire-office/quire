@@ -277,7 +277,7 @@ static R1D_NOTE_LAYOUT_BUILT: std::sync::atomic::AtomicU64 = std::sync::atomic::
 /// 鍵的完備性論證（逐行走 `build_note_entries` 的輸入面，一個不漏）：
 /// * `anchors`／`end_anchors`＝`collect_anchors(_of)` 對發射投影的唯一消費輸出。
 ///   `collect_anchors` 吃整份 `paras_eff`，但本函式對 `paras_eff` 的**全部**消費
-///   只有三處：两条 `collect_*`（輸出＝本鍵的錨點清單）與 `note_chain` 查
+///   只有三處：兩條 `collect_*`（輸出＝本鍵的錨點清單）與 `note_chain` 查
 ///   錨點 run 樣式（輸出＝`mark_styles`／`end_mark_styles`，同樣入鍵）。
 ///   ⇒ 「錨點清單＋記號樣式全等」就等於「`paras_eff` 對本函式的全部貢獻全等」，
 ///   不需要克隆 15,934 段正文（bug65649 實測那一克隆 7ms）。
@@ -294,7 +294,7 @@ static R1D_NOTE_LAYOUT_BUILT: std::sync::atomic::AtomicU64 = std::sync::atomic::
 /// * `styles_xml`／`theme_xml`／`rels_xml`＝級聯真值源明文（`style_table` 與
 ///   `ThemeFonts::from_parts` 的唯一來源；`styles_referenced` 吃 rels）。本庫
 ///   搬運紀律一律**精確相等**（比照 `TableLayout::same_layout_input`／
-///   `seed_break_cache`），故存明文而非摘要——伪碰撞零機會。
+///   `seed_break_cache`），故存明文而非摘要——僞碰撞零機會。
 /// * `content_w`／`end_w`＝級聯與排布的寬軸（`content_w_pt()`／
 ///   `end_content_w_pt()` 的輸出值；兩者都是純函數輸出，存輸出即涵蓋其輸入）。
 /// * `auto_pitch_buggy`＝`K6_AUTO_PITCH_BUGGY` 開關快照（`cascade_note_entries`
@@ -327,7 +327,7 @@ struct NoteCarryKey {
 /// 否則取首個 `word/theme/*.xml`）。刀 3 指紋的 theme 軸必須與級聯**讀的是同一份
 /// 明文**——寫死 `theme1.xml` 會在非慣例命名的 theme part 檔上錯搬，故連
 /// 回退順序一起複刻（本檔無法 import ooxml 私函式，複刻處附口徑來源）。
-fn note_theme_part<'a>(parts: &'a BTreeMap<String, Vec<u8>>) -> Option<&'a [u8]> {
+fn note_theme_part(parts: &BTreeMap<String, Vec<u8>>) -> Option<&[u8]> {
     let key = if parts.contains_key("word/theme/theme1.xml") {
         Some("word/theme/theme1.xml")
     } else {

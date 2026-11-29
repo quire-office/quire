@@ -40,6 +40,19 @@
 
 use quire_engine::{DocPos, Engine, Mutation, SubDocTarget};
 
+/// 探針 serialize 鎖（比照 `r1a_replay_k29_family.rs::R1F_ENV`／`r1_redo_multistep.rs`
+/// 紀律）：燈 2／3／5a 皆走 `reset_derive_probe()` → 編輯 → `derive_probe_snapshot()`
+/// 的**差值**口徑，而探針是全程序共享的 `AtomicU64`。平行執行緒下若別盞的 reset
+/// 落進本盞測量窗，`after - before` 會 u64 下溢直接 panic（run 5 實錄：燈 5a 單跑
+/// 綠、整卷平行跑紅＝同因）。正向斷言（≥1）擋得住「別人多加」，擋不住「別人歸零」，
+/// 故三者全程持鎖互斥。
+static R1D_NOTE_PROBE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn probe_guard() -> std::sync::MutexGuard<'static, ()> {
+    // 中毒不致命：持鎖者 panic 不留髒狀態（探針計數不影響正確性斷言），還原守衛繼續。
+    R1D_NOTE_PROBE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 const BUG65649: &[u8] = include_bytes!("../../../corpus/poi/test-data_document_bug65649.docx");
 
 /// 顯示列表逐頁 dump（同形比對＋非空預留斷言用）。
@@ -53,7 +66,7 @@ fn display_lists(engine: &Engine) -> Vec<String> {
         .collect()
 }
 
-/// 找一個**不碰任何註腳錨點**的正文段（其 `cp:0` 打字不會推动任何錨點）。
+/// 找一個**不碰任何註腳錨點**的正文段（其 `cp:0` 打字不會推動任何錨點）。
 fn para_far_from_note_anchors(engine: &Engine) -> usize {
     let anchors: Vec<usize> = engine.debug_note_anchor_paras().into_iter().collect();
     for para in (anchors.len() + 50)..engine.paragraph_count() {
@@ -118,9 +131,7 @@ fn align_center(engine: &mut Engine, para: usize) {
 fn edit_note_body(engine: &mut Engine, note_id: i32) {
     engine
         .apply_mutation(Mutation::InsertText {
-            target: SubDocTarget::Footnote {
-                note_id: note_id as i32,
-            },
+            target: SubDocTarget::Footnote { note_id },
             pos: DocPos { para: 0, cp: 0 },
             text: "改".to_string(),
             style_override: None,
@@ -161,6 +172,7 @@ fn lamp1b_isomorphism_on_note_body_edit() {
 /// 只會**增加**計數，故只斷「正向增量」不斷精確值。
 #[test]
 fn lamp2_untouched_notes_take_the_carry_path() {
+    let _guard = probe_guard();
     let mut engine = Engine::from_docx_bytes(BUG65649).expect("開檔失敗");
     let para = para_far_from_note_anchors(&engine);
     Engine::reset_derive_probe();
@@ -183,6 +195,7 @@ fn lamp2_untouched_notes_take_the_carry_path() {
 /// 的同形鎖就量不到註腳，這裡先把它拆穿。
 #[test]
 fn lamp3_dirty_note_source_rebuilds_and_shows() {
+    let _guard = probe_guard();
     let probe = Engine::from_docx_bytes(BUG65649).expect("開檔失敗");
     let id = probe.debug_first_note_id().expect("bug65649 應有註腳本體") as i32;
     let before_lists = display_lists(&probe);
@@ -236,6 +249,7 @@ fn lamp4_workload_reserve_table_is_non_trivial() {
 /// 若指紋漏了錨點軸，編輯態會沿用「錨點還在原位」的舊記號座標 ⇒ 本盞抓得到。
 #[test]
 fn lamp5a_anchor_shift_rebuilds() {
+    let _guard = probe_guard();
     let probe = Engine::from_docx_bytes(BUG65649).expect("開檔失敗");
     let anchors = probe.debug_note_anchor_paras();
     assert!(
@@ -286,8 +300,8 @@ fn lamp5a_anchor_shift_rebuilds() {
 ///    memo）⇒ 本盞**同紅**、紅點逐字相同 ⇒ 刀 3 的任何一條臂都不在因果路徑上。
 /// 2. 本分支 diff（`46e8d0c..HEAD`）對增量打字臂的關鍵字 `replace_paragraph_text`
 ///    ／`compute_markers` **零命中**（實測 `git diff | grep -c` ＝ 0）。
-/// ⇒ 病灶在 `apply_mutation` 非結構臂的「文字回填＋編號 marker 重投影」面
-/// （`mutation.rs` 屬本卡禁區，未動一字）。已開單交 PM 路由，修復後解 ignore。
+///    ⇒ 病灶在 `apply_mutation` 非結構臂的「文字回填＋編號 marker 重投影」面
+///    （`mutation.rs` 屬本卡禁區，未動一字）。已開單交 PM 路由，修復後解 ignore。
 #[test]
 #[ignore = "欠債燈：InsertText 增量臂丟失編號 marker 投影＋懸掛縮排 x（先於刀 3 存在，非本刀病灶；見文件注）"]
 fn lamp5b_anchor_shift_isomorphism_debt() {

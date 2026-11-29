@@ -318,7 +318,7 @@ pub fn read_sections_endnote_pr(xml: &[u8]) -> Vec<Option<NotePr>> {
 /// * 回 `false` ⇒ 明文無該名字串 ⇒ 全節必 `None`，而「全 `None` 清單」與
 ///   「空清單」在唯一消費路徑（`sect_pr.get(id).copied().flatten()`）
 ///   逐位元組同值 ⇒ 守門命中直接回空清單，語意零變化。
-/// * 回 `true` ⇒ 可能有（含偽阳性）⇒ 照舊全掃。偽阳性只多花一次全掃，
+/// * 回 `true` ⇒ 可能有（含偽陽性）⇒ 照舊全掃。偽陽性只多花一次全掃，
 ///   不改變任何輸出——保守方向正確。
 fn sections_declare_note_pr(xml: &[u8], footnote: bool) -> bool {
     let needle: &str = if footnote { "footnotePr" } else { "endnotePr" };
