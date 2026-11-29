@@ -47,7 +47,9 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use thiserror::Error;
 
-use quire_ooxml::{Change, ZipBundle, MAX_ENTRY_DECOMPRESSED_SIZE, MAX_TOTAL_DECOMPRESSED_SIZE};
+use quire_ooxml::{
+    Change, ZipBundle, ZipError, MAX_ENTRY_DECOMPRESSED_SIZE, MAX_TOTAL_DECOMPRESSED_SIZE,
+};
 
 #[derive(Error, Debug)]
 pub enum XlsxError {
@@ -114,37 +116,60 @@ impl XlsxBundle {
         self.bundle.file_entries().count()
     }
 
-    /// part 明文（解壓後）。缺 part 或超過累計解壓上限 → None（誠實，不虛構）。
-    pub fn part(&self, name: &str) -> Option<Vec<u8>> {
-        let entry = self.bundle.entry(name)?;
+    /// part 明文（解壓後），回報 zip 毀損／CRC 錯誤／超限；僅在 part 不存在時回傳 `Ok(None)`。
+    pub fn part_checked(&self, name: &str) -> Result<Option<Vec<u8>>, XlsxError> {
+        let Some(entry) = self.bundle.entry(name) else {
+            return Ok(None);
+        };
         let used = self.decoded_bytes.load(Ordering::Relaxed);
         let remaining = MAX_TOTAL_DECOMPRESSED_SIZE.saturating_sub(used);
         let limit = MAX_ENTRY_DECOMPRESSED_SIZE.min(remaining);
-        let plain = entry.decoded_with_limit(limit).ok()?;
+        let plain = entry.decoded_with_limit(limit).map_err(|e| match e {
+            ZipError::TooLarge { name, .. } if remaining < MAX_ENTRY_DECOMPRESSED_SIZE => {
+                XlsxError::from(ZipError::TooLarge {
+                    name,
+                    limit: MAX_TOTAL_DECOMPRESSED_SIZE,
+                })
+            }
+            other => XlsxError::from(other),
+        })?;
         let prev = self.decoded_bytes.fetch_add(plain.len(), Ordering::Relaxed);
         if prev.saturating_add(plain.len()) > MAX_TOTAL_DECOMPRESSED_SIZE {
-            return None;
+            return Err(XlsxError::from(ZipError::TooLarge {
+                name: name.to_string(),
+                limit: MAX_TOTAL_DECOMPRESSED_SIZE,
+            }));
         }
-        Some(plain)
+        Ok(Some(plain))
+    }
+
+    /// part 明文（解壓後）。缺 part 或超過累計解壓上限 → None（誠實，不虛構）。
+    pub fn part(&self, name: &str) -> Option<Vec<u8>> {
+        self.part_checked(name).ok().flatten()
     }
 
     /// workbook 模型：純讀取投影（見模組頭容錯口徑）——本方法**不失敗**：
     /// 缺 part／空 rels／XML 畸形一律落空集合或盡力已讀條目。
     pub fn workbook_model(&self) -> WorkbookModel {
         let content_types = self
-            .part(model::CONTENT_TYPES_PART)
+            .part_checked(model::CONTENT_TYPES_PART)
+            .ok()
+            .flatten()
             .map(|b| read_content_types(&b))
             .unwrap_or_default();
         // rels：缺 part＝None（→ sheet 清單空，卡面口徑）；存在＝Some（可為空表）。
         let rels: Option<BTreeMap<String, Option<String>>> = self
-            .part(model::WORKBOOK_RELS_PART)
+            .part_checked(model::WORKBOOK_RELS_PART)
+            .ok()
+            .flatten()
             .map(|b| model::read_workbook_rels(&b, "xl"))
             .map(|v| v.into_iter().map(|r| (r.id, r.target_part)).collect());
+        let workbook_xml = self.part_checked(model::WORKBOOK_PART).ok().flatten();
         let mut m = read_workbook(
-            self.part(model::WORKBOOK_PART).as_deref(),
+            workbook_xml.as_deref(),
             rels.as_ref(),
             &|name| self.bundle.entry(name).is_some(),
-            &|name| self.part(name),
+            &|name| self.part_checked(name).ok().flatten(),
         );
         m.content_types = content_types;
         m
@@ -156,7 +181,7 @@ impl XlsxBundle {
     /// （誠實；`sheet_cells` 對 `t="s"` 走懸空引用口徑）。
     pub fn shared_strings(&self) -> Option<SharedStrings> {
         let mut path: Option<String> = None;
-        if let Some(rels_bytes) = self.part(model::WORKBOOK_RELS_PART) {
+        if let Some(rels_bytes) = self.part_checked(model::WORKBOOK_RELS_PART).ok()? {
             for rel in model::read_workbook_rels(&rels_bytes, "xl") {
                 if let Some(target) = rel.target_part {
                     if target.rsplit('/').next() == Some("sharedStrings.xml") {
@@ -166,11 +191,14 @@ impl XlsxBundle {
                 }
             }
         }
-        // 查無 rels 歸屬才退回慣例路徑（兩條都缺 → None，誠實不虛構）。
-        let bytes = path
-            .as_deref()
-            .and_then(|p| self.part(p))
-            .or_else(|| self.part(SHARED_STRINGS_PART))?;
+        // 查無 rels 歸屬才退回慣例路徑（rels 指向之 part 若解壓／CRC 失敗不退回）。
+        let bytes = match path.as_deref() {
+            Some(p) => match self.part_checked(p).ok()? {
+                Some(b) => b,
+                None => self.part_checked(SHARED_STRINGS_PART).ok().flatten()?,
+            },
+            None => self.part_checked(SHARED_STRINGS_PART).ok().flatten()?,
+        };
         Some(read_shared_strings(&bytes))
     }
 
@@ -179,7 +207,10 @@ impl XlsxBundle {
     /// （設計書 §4.5 缺樣式檔容錯口徑）。
     pub fn styles(&self) -> StyleSheetModel {
         let mut path: Option<String> = None;
-        if let Some(rels_bytes) = self.part(model::WORKBOOK_RELS_PART) {
+        let Ok(rels_opt) = self.part_checked(model::WORKBOOK_RELS_PART) else {
+            return StyleSheetModel::default();
+        };
+        if let Some(rels_bytes) = rels_opt {
             for rel in model::read_workbook_rels(&rels_bytes, "xl") {
                 if let Some(target) = rel.target_part {
                     if target.rsplit('/').next() == Some("styles.xml") {
@@ -189,10 +220,14 @@ impl XlsxBundle {
                 }
             }
         }
-        let bytes = path
-            .as_deref()
-            .and_then(|p| self.part(p))
-            .or_else(|| self.part(STYLES_PART));
+        let bytes = match path.as_deref() {
+            Some(p) => match self.part_checked(p) {
+                Ok(Some(b)) => Some(b),
+                Ok(None) => self.part_checked(STYLES_PART).ok().flatten(),
+                Err(_) => None,
+            },
+            None => self.part_checked(STYLES_PART).ok().flatten(),
+        };
         match bytes {
             Some(b) => read_styles(&b),
             None => StyleSheetModel::default(),
@@ -202,7 +237,7 @@ impl XlsxBundle {
     /// 一個 sheet part 的 cell 級投影（X1b / X2，只讀；自動帶入 SST 查表與 styles 樣式投影）。
     /// part 不存在／CRC 毀損（誠實解碼失敗）→ None，不虛構。
     pub fn sheet_cells(&self, part: &str) -> Option<SheetCells> {
-        let xml = self.part(part)?;
+        let xml = self.part_checked(part).ok().flatten()?;
         let styles = self.styles();
         Some(read_sheet_cells_with_styles(
             &xml,

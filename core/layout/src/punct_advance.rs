@@ -74,7 +74,7 @@ static CAMBRIA: &[(u32, f32)] = &[
 ];
 
 /// Times New Roman／Liberation Serif → 真 `times.ttf`。
-/// U+2026 真值恰 1.0000 em（LO rawdict 實渲亦 1.000）⇒ 表中不列（覆寫等於現態）。
+/// U+2026／U+2015 真值恰 1.0000 em（LO rawdict 實渲亦 1.000）⇒ 表中不列（覆寫等於現態）。
 static TIMES: &[(u32, f32)] = &[
     em(0x2018, 0.3330),
     em(0x2019, 0.3330),
@@ -82,7 +82,6 @@ static TIMES: &[(u32, f32)] = &[
     em(0x201D, 0.4438),
     em(0x00B7, 0.3330),
     em(0x2022, 0.3501),
-    em(0x2015, 1.0000),
     em(0x2010, 0.3330),
 ];
 
@@ -108,7 +107,6 @@ static NOTO_SERIF: &[(u32, f32)] = &[
     em(0x2022, 0.3620),
     em(0x2027, 0.2500),
     em(0x2025, 0.5360),
-    em(0x2015, 1.0000),
     em(0x2010, 0.3100),
 ];
 
@@ -131,14 +129,29 @@ const ARMS: &[&[(u32, f32)]] = &[CALIBRI, CAMBRIA, TIMES, ARIAL, NOTO_SERIF, TRE
 /// （同名同分組，未命中＝`PUNCT_ARM_NONE`）；兩表若走樣，`e1c_subset_punct`
 /// 的對齊鎖會先紅。
 pub fn punct_arm_for_face(face: &str) -> u8 {
-    match face.trim().to_lowercase().as_str() {
-        "calibri" | "carlito" => 1,
-        "cambria" | "caladea" => 2,
-        "liberation serif" | "liberationserif" | "times new roman" | "times" => 3,
-        "arial" | "liberation sans" | "liberationsans" | "helvetica" => 4,
-        "noto serif" | "notoserif" => 5,
-        "trebuchet ms" | "trebuchetms" => 6,
-        _ => PUNCT_ARM_NONE,
+    let f = face.trim();
+    if f.eq_ignore_ascii_case("calibri") || f.eq_ignore_ascii_case("carlito") {
+        1
+    } else if f.eq_ignore_ascii_case("cambria") || f.eq_ignore_ascii_case("caladea") {
+        2
+    } else if f.eq_ignore_ascii_case("liberation serif")
+        || f.eq_ignore_ascii_case("liberationserif")
+        || f.eq_ignore_ascii_case("times new roman")
+        || f.eq_ignore_ascii_case("times")
+    {
+        3
+    } else if f.eq_ignore_ascii_case("arial")
+        || f.eq_ignore_ascii_case("liberation sans")
+        || f.eq_ignore_ascii_case("liberationsans")
+        || f.eq_ignore_ascii_case("helvetica")
+    {
+        4
+    } else if f.eq_ignore_ascii_case("noto serif") || f.eq_ignore_ascii_case("notoserif") {
+        5
+    } else if f.eq_ignore_ascii_case("trebuchet ms") || f.eq_ignore_ascii_case("trebuchetms") {
+        6
+    } else {
+        PUNCT_ARM_NONE
     }
 }
 

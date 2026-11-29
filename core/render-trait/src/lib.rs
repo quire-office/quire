@@ -9,6 +9,10 @@ pub const FLAG_BOLD: u8 = 1;
 pub const FLAG_ITALIC: u8 = 2;
 pub const FLAG_UNDERLINE: u8 = 4;
 pub const FLAG_STRIKE: u8 = 8;
+/// 行方向旗標（復用 `DrawItem::Text.flags` 高 4 位，與樣式旗標共用單一真值源）。
+pub const FLAG_DIR_VERT270: u8 = 16;
+pub const FLAG_DIR_VERT: u8 = 32;
+pub const FLAG_DIR_EAVERT: u8 = 64;
 
 /// 底線形態（ECMA-376 §17.3.2.41 `w:u/@w:val` ST_UnderlineValues 子集）。
 ///
@@ -200,6 +204,9 @@ mod tests {
         assert_eq!(FLAG_ITALIC, 2);
         assert_eq!(FLAG_UNDERLINE, 4);
         assert_eq!(FLAG_STRIKE, 8);
+        assert_eq!(FLAG_DIR_VERT270, 16);
+        assert_eq!(FLAG_DIR_VERT, 32);
+        assert_eq!(FLAG_DIR_EAVERT, 64);
         assert_eq!(default_opaque_black(), 0xFF00_0000);
     }
 

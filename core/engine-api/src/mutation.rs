@@ -3827,9 +3827,7 @@ impl Engine {
             }
         }
 
-        while !self.is_settled() {
-            self.reflow_step_json();
-        }
+        self.settle_layout();
 
         // 建立 Undo 記錄
         let reverse_patch = XmlReversePatch {
@@ -3872,15 +3870,42 @@ impl Engine {
         })
     }
 
-    /// 批次套用 Mutation。
+    /// 批次套用 Mutation（任一操作失敗時原子回滾已套用的前序操作，並合併所有受影響 part）。
     pub fn apply_batch(&mut self, ops: Vec<Mutation>) -> Result<MutationOutcome, MutationError> {
-        let mut last_outcome = None;
-        for op in ops {
-            last_outcome = Some(self.apply_mutation(op)?);
+        if ops.is_empty() {
+            return Err(MutationError::XmlPatchRejected {
+                detail: "空批次操作".to_string(),
+            });
         }
-        last_outcome.ok_or_else(|| MutationError::XmlPatchRejected {
+        let prev_redo = std::mem::take(&mut self.redo_stack);
+        let mut applied_count: usize = 0;
+        let mut touched_parts: Vec<String> = Vec::new();
+        let mut last_outcome: Option<MutationOutcome> = None;
+        for op in ops {
+            match self.apply_mutation(op) {
+                Ok(mut outcome) => {
+                    applied_count += 1;
+                    for part in std::mem::take(&mut outcome.touched_parts) {
+                        if !touched_parts.contains(&part) {
+                            touched_parts.push(part);
+                        }
+                    }
+                    last_outcome = Some(outcome);
+                }
+                Err(e) => {
+                    for _ in 0..applied_count {
+                        let _ = self.undo();
+                    }
+                    self.redo_stack = prev_redo;
+                    return Err(e);
+                }
+            }
+        }
+        let mut outcome = last_outcome.ok_or_else(|| MutationError::XmlPatchRejected {
             detail: "空批次操作".to_string(),
-        })
+        })?;
+        outcome.touched_parts = touched_parts;
+        Ok(outcome)
     }
 
     /// 限制 `undo_stack` 記憶體上限，防止大檔連續編輯造成 WASM OOM（至少保留最新一筆）。

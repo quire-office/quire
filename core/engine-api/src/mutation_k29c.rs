@@ -1579,9 +1579,7 @@ impl Engine {
             }
         }
 
-        while !self.is_settled() {
-            self.reflow_step_json();
-        }
+        self.settle_layout();
 
         Ok(MutationOutcome {
             events: Vec::new(),

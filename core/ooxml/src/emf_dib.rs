@@ -389,24 +389,34 @@ fn decode_dib(body: &[u8], layout: &RecordLayout) -> Option<DibPixels> {
     }
     let top_down = h < 0;
     let height = h.unsigned_abs();
-    let masks = match comp {
-        BI_RGB => None,
+    let (masks, prefix) = match comp {
+        BI_RGB => (None, 0usize),
         BI_BITFIELDS => {
-            // 遮罩位置兩式皆有實例：`biSize>40` 時在 BIH 內（BITMAPINFO 延伸，
-            // cbBmi=52）；`biSize==40` 時在像素區開頭 12B（DIB 載體慣例）。
+            // BI_BITFIELDS 僅定義於 16bpp 與 32bpp；24bpp 一律拒絕。
+            if !matches!(bit_count, 16 | 32) {
+                return None;
+            }
+            // 遮罩位置兩式皆有實例：`biSize>=52 && cbBmi>=52` 時在 BIH 內（BITMAPINFO 延伸）；
+            // 否則在像素區開頭 12B（DIB 載體慣例），此時 prefix=12 避免把遮罩當像素解。
             if bi_size >= 52 && layout.cb_bmi >= 52 {
-                Some((
-                    u32::from_le_bytes(bmi[40..44].try_into().ok()?),
-                    u32::from_le_bytes(bmi[44..48].try_into().ok()?),
-                    u32::from_le_bytes(bmi[48..52].try_into().ok()?),
-                ))
+                (
+                    Some((
+                        u32::from_le_bytes(bmi[40..44].try_into().ok()?),
+                        u32::from_le_bytes(bmi[44..48].try_into().ok()?),
+                        u32::from_le_bytes(bmi[48..52].try_into().ok()?),
+                    )),
+                    0usize,
+                )
             } else {
                 let b = body.get(layout.bits..layout.bits + 12)?;
-                Some((
-                    u32::from_le_bytes(b[0..4].try_into().ok()?),
-                    u32::from_le_bytes(b[4..8].try_into().ok()?),
-                    u32::from_le_bytes(b[8..12].try_into().ok()?),
-                ))
+                (
+                    Some((
+                        u32::from_le_bytes(b[0..4].try_into().ok()?),
+                        u32::from_le_bytes(b[4..8].try_into().ok()?),
+                        u32::from_le_bytes(b[8..12].try_into().ok()?),
+                    )),
+                    12usize,
+                )
             }
         }
         // BI_PNG(69)/BI_JPEG(70)/RLE 系：不支援（P5-diag §5 記錄為後續卡）。
@@ -414,18 +424,13 @@ fn decode_dib(body: &[u8], layout: &RecordLayout) -> Option<DibPixels> {
     };
     let bpp_bytes = bit_count / 8;
     let stride = (w * bit_count).div_ceil(32) * 4;
-    // BI_BITFIELDS 且遮罩走像素區前綴時，cbBits 含那 12 位元組。
-    let prefix = if comp == BI_BITFIELDS && bi_size < 52 {
-        12
-    } else {
-        0
-    };
     let need = stride.checked_mul(height as usize)?;
+    let total_need = prefix.checked_add(need)?;
     let avail = body.len().saturating_sub(layout.bits);
-    if avail < prefix + need || layout.cb_bits < prefix + need {
+    if avail < total_need || layout.cb_bits < total_need {
         return None;
     }
-    let base = body.get(layout.bits + prefix..layout.bits + prefix + need)?;
+    let base = body.get(layout.bits + prefix..layout.bits + total_need)?;
     let mut rgba = vec![0u8; w * height as usize * 4];
     for y in 0..height as usize {
         // `biHeight>0`＝bottom-up（DIB 預設）；負高＝top-down。
@@ -438,13 +443,20 @@ fn decode_dib(body: &[u8], layout: &RecordLayout) -> Option<DibPixels> {
                 16 => {
                     let v = u16::from_le_bytes(row[src..src + 2].try_into().ok()?) as u32;
                     match masks {
-                        Some(m) => expand16_masked(v, m),
+                        Some(m) => expand16_masked(v, m)?,
                         None => expand1555(v),
                     }
                 }
-                // 24/32bpp：BGR(A)。32bpp 的第四位元組在 Windows DIB 是未定義
-                // 保留（實務常為 0）⇒ 一律按不透明處理，不能照抄 alpha，
-                // 否則整張圖變全透明。
+                // 32bpp：BI_BITFIELDS 依遮罩展開；BI_RGB 採 BGR(X)，第四位元組在 Windows DIB
+                // 是未定義保留（實務常為 0）⇒ 一律按不透明處理，不能照抄 alpha。
+                32 => match masks {
+                    Some(m) => {
+                        let v = u32::from_le_bytes(row[src..src + 4].try_into().ok()?);
+                        expand16_masked(v, m)?
+                    }
+                    None => (row[src + 2], row[src + 1], row[src]),
+                },
+                // 24bpp BI_RGB：BGR（BI_BITFIELDS 已於上方擋下）。
                 _ => (row[src + 2], row[src + 1], row[src]),
             };
             let d = dst_y + x * 4;
@@ -478,22 +490,26 @@ fn expand1555(v: u32) -> (u8, u8, u8) {
 }
 
 /// `BI_BITFIELDS`：依遮罩取位、按遮罩位元數標到 8 位元（5bit→×255/31、
-/// 6bit→×255/63、8bit→原值）。X 位元（遮罩外高位）自然丟棄。
-fn expand16_masked(v: u32, (rm, gm, bm): Masks) -> (u8, u8, u8) {
-    let f = |m: u32| -> u8 {
+/// 6bit→×255/63、8bit→原值）。遮罩非連續位元時回 `None` 拒絕。
+fn expand16_masked(v: u32, (rm, gm, bm): Masks) -> Option<(u8, u8, u8)> {
+    let f = |m: u32| -> Option<u8> {
         if m == 0 {
-            return 0;
+            return Some(0);
         }
         let shift = m.trailing_zeros();
-        let bits = (m >> shift).count_ones();
+        let shifted = m >> shift;
+        if (shifted & shifted.wrapping_add(1)) != 0 {
+            return None;
+        }
+        let bits = shifted.count_ones();
         let raw = (v & m) >> shift;
         if bits >= 8 {
-            raw.min(255) as u8
+            Some((raw >> (bits - 8)) as u8)
         } else {
-            ((raw * 255) / ((1u32 << bits) - 1)) as u8
+            Some(((raw * 255) / ((1u32 << bits) - 1)) as u8)
         }
     };
-    (f(rm), f(gm), f(bm))
+    Some((f(rm)?, f(gm)?, f(bm)?))
 }
 
 #[cfg(test)]

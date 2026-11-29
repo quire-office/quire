@@ -126,8 +126,6 @@ pub struct OdfBundle {
     zip: ZipBundle,
     mimetype_status: MimetypeStatus,
     manifest: Manifest,
-    changes: BTreeMap<String, Change>,
-    extras: BTreeMap<String, Vec<u8>>,
     decoded_bytes: AtomicUsize,
 }
 
@@ -187,16 +185,16 @@ impl OdfBundle {
             zip,
             mimetype_status,
             manifest,
-            changes: BTreeMap::new(),
-            extras: BTreeMap::new(),
             decoded_bytes: AtomicUsize::new(manifest_bytes.len()),
         })
     }
 
     /// 無損存回：未修改條目逐位元組保留原始狀態（byte-identical）
     pub fn save(&self) -> Result<Vec<u8>, OdfError> {
+        let changes: BTreeMap<String, Change> = BTreeMap::new();
+        let extras: BTreeMap<String, Vec<u8>> = BTreeMap::new();
         self.zip
-            .serialize(&self.changes, &self.extras)
+            .serialize(&changes, &extras)
             .map_err(OdfError::Zip)
     }
 
