@@ -458,13 +458,24 @@ save_docx()，t_8f027c1b 加 (f) InsertBreak，t_5b3ede03 只改了 (c) 的標�
 （env 在 `apply_mutation` 呼叫當下被讀），只是標籤誤導；本記帳以 (g) 的 146.32 佐證
 回塞確實生效。修標籤需動 bench 的模式判定面（不在本卡射程，交 PM 決定是否順手）。
 
-**零回退佐證**：`cargo test --workspace` **1201 passed／0 failed／2 ignored**
-（＝t_5b3ede03 收線態 1197＋本卡淨新增 4 盞 r1g，**基線一條不掉**）；roundtrip
-fixtures **22/22**＋corpus **399/399** byte-identical；`check-layering.sh`／
-clippy `-D warnings`／fmt／wasm32 七 crate check／goldens（shaping 12／pagination 4／
-tables 5）全綠（八閘逐閘留痕 `GATE_SUMMARY fail=0`）。正交性親跑：本卡投藥後
-`r1d_note_carry`／`r1f_insert_break_structural`／`r1b_note_seed` 三卷**全綠**——
-起手預掃「`relayout_calls()` 恆 0 型反向鎖」全庫載體皆 `InsertText`、`DeleteRange`
-零命中，實測驗證無需改任何別卡考卷口徑。回塞鑑別：
-`scripts/delete_range_structural_buggy_replay.sh` ⇒ 燈 1＋燈 2 必紅、燈 3／燈 4
-兩態自證綠。
+**零回退佐證（兩態皆記帳，因 main 於本卡 run 中途前進）**：
+- **基線態**（本卡開工基線＝PM 合併態 `3c7a76c`）：`cargo test --workspace`
+  **1201 passed／0 failed／2 ignored**＝t_5b3ede03 收線態 1197＋本卡淨新增 4 盞 r1g，
+  **基線一條不掉**。
+- **合併態**（main 中途由 batch2 合併前進至 `6b78c9a`，本分支依 PM 紀律分支側
+  `git merge main` 落地後重跑八閘）：**1211 passed／0 failed／2 ignored**＝上述 1201
+  ＋上游 batch2 自帶 **10 盞**（逐檔核對 `#[test]` 數：`r2b_batch_atomic_rollback`
+  0→3、`u5m_mixedcol_pagewide` 0→5、`core/ooxml/src/emf_dib.rs` 單元 9→11），
+  加總恰 +10 ⇒ **本卡未吃掉也未新增任何別卷測試**；r1g 四盞兩態皆綠。上游新卷
+  `r2b` 只用 `InsertText` 做 `apply_batch`，不碰 `DeleteRange`，故未新增任何本卡
+  反向鎖碰撞（合併後重掃 `relayout_calls`×`DeleteRange`＝零命中）。
+- **其餘七閘（兩態皆綠，合併態逐閘留痕 `GATE_SUMMARY fail=0`）**：roundtrip
+  fixtures **22/22**＋corpus **399/399** byte-identical；`check-layering.sh`／
+  clippy `-D warnings`／fmt／wasm32 七 crate check／goldens（shaping 12／
+  pagination 4／tables 5）全綠。正交性親跑：本卡投藥後
+  `r1d_note_carry`／`r1f_insert_break_structural`／`r1b_note_seed` 三卷**全綠**——
+  起手預掃「`relayout_calls()` 恆 0 型反向鎖」全庫載體皆 `InsertText`、
+  `DeleteRange` 零命中，實測驗證無需改任何別卡考卷口徑。
+- **回塞鑑別**：`scripts/delete_range_structural_buggy_replay.sh` ⇒ 燈 1＋燈 2
+  必紅、燈 3／燈 4 兩態自證綠（`DELETE_RANGE_STRUCTURAL_BUGGY=1` 外部 export 態，
+  實紅頁數 11／2 與修前探針逐字同值）。
