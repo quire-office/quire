@@ -1906,6 +1906,20 @@ fn insert_text_structural_buggy() -> bool {
     std::env::var_os("INSERT_TEXT_STRUCTURAL_BUGGY").is_some()
 }
 
+/// t_960ab0f8 回塞鎖（比照 `INSERT_TEXT_STRUCTURAL_BUGGY`／`INSERT_BREAK_STRUCTURAL_BUGGY`
+/// 口徑）：`DELETE_RANGE_STRUCTURAL_BUGGY=1` 把 `DeleteRange` 臂**同段局部刪除**兩個分支
+/// （`replace_span` 命中與 else 整段重建）的 `structural` 退回修前的 `false`——刪除只走
+/// 增量回填臂（只串 `<w:t>`、整段塞進 `runs[0]`、其餘清空），逐字復刻「編輯態整段融成
+/// 一整條 run（tab 停止位與 run 邊界遺失）vs 存檔重開態正確分列」缺陷形態。考卷
+/// `tests/r1g_delete_range_structural.rs` 燈 1／燈 2 據此鑑別回紅，`relayout_calls`
+/// 增量在回塞態歸零；env 鎖零改檔，禁 checkout/reset 鐵律天然滿足。按呼叫當下讀 env。
+///
+/// 口徑邊界（勿擴大）：本鎖**只**動同段局部刪除那兩個分支的旗標。跨段刪除分支
+/// （`range.start.para != range.end.para`）修前修後都是 `true`，不在本鎖射程內。
+fn delete_range_structural_buggy() -> bool {
+    std::env::var_os("DELETE_RANGE_STRUCTURAL_BUGGY").is_some()
+}
+
 /// 開標籤（非閉、非自閉合）的完整元素名（`w:fldSimple` 之類）；否則 `None`。
 fn open_tag_full_name(tag: &str) -> Option<&str> {
     if !tag.starts_with('<') || tag.starts_with("</") || tag.ends_with("/>") {
@@ -3104,6 +3118,30 @@ impl Engine {
                             para: range.start.para,
                             cp: range.start.cp,
                         };
+                        // t_960ab0f8：**同段局部刪除的兩個分支都必須標 structural=true**
+                        // （比照 t_8f027c1b 對 `InsertBreak`、t_5b3ede03 對 `InsertText`
+                        // 的同一取捨：卡面預授權的「慢但正確」）。本分支是 Slice 1 的
+                        // 單一 `<w:t>` 局部刪除（巢狀文字框段落安全），走的是**增量回填臂**：
+                        // `extract_para_text_from_xml` 只串接 `<w:t>` 本體（見該函式），
+                        // `<w:tab/>`／`<w:br/>`／run 邊界一個都不採集，接著把整段文字塞進
+                        // `runs[0]`、其餘 `runs.text.clear()`。於是**編輯態**看到的是一條
+                        // 融合 run（tab 停止位遺失⇒正文直接接在記號後），**存檔重開態**才由
+                        // `derive()` 逐 run 重解析出 `tab_count`／run 邊界⇒正文跳到 tab
+                        // 停止位。同一份文件兩個真相，違反「顯示態與存檔態同形」核心宣稱。
+                        //
+                        // 與 `InsertText` 臂是**同一個機械成因**（同一支回填器），差別只在
+                        // 編輯方向；因此正當性同一：**回填文字不等於重投影派生層**，凡寫了
+                        // OOXML 就必須讓 `derive()` 看過 ⇒ 標 true 走 `rebuild_derived()`。
+                        // 不在增量臂手搓第二套 run/tab/marker 語意（卡面明文禁止）。
+                        //
+                        // 頁數鎖抓不到本病灶：實測編輯態與重開態**頁數同為 190**，紅的是
+                        // byte 級顯示列表同形（探針實錄：第 1–11 頁分歧）。
+                        //
+                        // 代價（記帳見 docs/r1b-perf-baseline.md 本卡章）：局部刪除改走全量
+                        // 重建，刪除路徑的 p95 必然上升——這是「慢但正確」的**正當**變動；
+                        // 增量刪除路徑的速度是 R1-e（t_b56e399f）的軸，本卡不順手改快取。
+                        let structural = !delete_range_structural_buggy();
+
                         (
                             part_name.to_string(),
                             applied,
@@ -3111,7 +3149,7 @@ impl Engine {
                             Some(range.start.para),
                             Some(caret_after),
                             new_xml,
-                            false,
+                            structural,
                         )
                     } else {
                         let text = std::str::from_utf8(xml).unwrap_or("");
@@ -3137,6 +3175,26 @@ impl Engine {
                             para: range.start.para,
                             cp: range.start.cp,
                         };
+                        // t_960ab0f8（分支 ②／同段 else）：**與分支 ① 同一取捨、同一成因**。
+                        // 本分支是刪除區間跨 `<w:t>` 節點邊界時的「前後綴拼回整段」重建
+                        // （`split_paragraph_xml` × 2 ＋ `paragraph_inner` 拼接），但落地後
+                        // 走的仍是**同一條增量回填臂**：`extract_para_text_from_xml` 只串
+                        // `<w:t>`，`<w:tab/>`／`<w:br/>`／run 邊界不採集，整段壓進 `runs[0]`
+                        // ⇒ 編輯態融 run、重開態才由 `derive()` 正確分列。XML 重寫方式與
+                        // 分支 ① 不同，**派生層缺口完全相同**，故 structural 必須同一口徑：
+                        // 凡寫了 OOXML 就讓 `derive()` 看過。
+                        //
+                        // 實測佐證（探針，檔頭逐字實錄）：本分支的紅與分支 ① **不是同一筆
+                        // 觀測**——`cp:112..115`（跨節點邊界）實得 **2 頁**分歧，而分支 ① 是
+                        // 11 頁；`relayout=0` 兩者皆同（派生層零重建）。故兩分支各自立鎖
+                        // （考卷 `r1g_delete_range_structural` 燈 1／燈 2），只標一條的
+                        // 半套修復會被燈 2 抓紅——本卡實際踩過：先只改分支 ① 時燈 2 即紅。
+                        //
+                        // 代價同分支 ①：改走全量重建 ⇒ 刪除路徑 p95 上升，屬「慢但正確」
+                        // 的正當變動（記帳見 docs/r1b-perf-baseline.md 本卡章）；增量刪除的
+                        // 速度是 R1-e（t_b56e399f）的軸。
+                        let structural = !delete_range_structural_buggy();
+
                         (
                             part_name.to_string(),
                             applied,
@@ -3144,7 +3202,7 @@ impl Engine {
                             Some(range.start.para),
                             Some(caret_after),
                             new_xml,
-                            false,
+                            structural,
                         )
                     }
                 } else {

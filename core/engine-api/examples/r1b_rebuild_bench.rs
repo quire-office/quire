@@ -428,6 +428,30 @@ fn run_workload(label: &str, bytes: Vec<u8>, rounds: usize) -> (f64, f64) {
             .unwrap_or_else(|e| panic!("{label} 收尾 undo（br-page）失敗：{e}"));
     }
 
+    // ---- (g) DeleteRange 同段局部刪除（t_960ab0f8：structural=true ⇒ rebuild_derived）----
+    // 比照 (f) 的穩態紀律：計時內只計 `apply_mutation`，計時外 undo 還回原態——刪除
+    // 若逐輪累積，p95 量到的是「文件被逐輪刪短」的帳單而非「刪一格」的帳單，
+    // 與 (a)(c)(d) 不可比。cp:5..6 落在段首 `<w:t>` 內 ⇒ 走 `replace_span` 命中分支
+    // （本卡病灶分支 ①；分支 ② 需跨節點邊界，座標隨文動故不入 bench，考卷燈 2 負責）。
+    let mut t_delrange = Vec::with_capacity(rounds);
+    for k in 0..rounds {
+        let para = [para_head, para_mid, para_tail][k % 3];
+        let t = Instant::now();
+        engine
+            .apply_mutation(Mutation::DeleteRange {
+                range: DocRange {
+                    target: SubDocTarget::Body,
+                    start: DocPos { para, cp: 5 },
+                    end: DocPos { para, cp: 6 },
+                },
+            })
+            .unwrap_or_else(|e| panic!("{label} DeleteRange 失敗：{e}"));
+        t_delrange.push(t.elapsed().as_secs_f64() * 1000.0);
+        engine
+            .undo()
+            .unwrap_or_else(|e| panic!("{label} 收尾 undo（DeleteRange）失敗：{e}"));
+    }
+
     // ---- 收斂性自證：全部編輯 undo 乾淨後零編輯存檔必須回到 byte-identical ----
     while engine.can_undo() {
         engine.undo().expect("收尾 undo");
@@ -444,6 +468,7 @@ fn run_workload(label: &str, bytes: Vec<u8>, rounds: usize) -> (f64, f64) {
     let (dm, d50, d95) = stats(&t_format);
     let (em, e50, e95) = stats(&t_save);
     let (fm, f50, f95) = stats(&t_break);
+    let (gm, g50, g95) = stats(&t_delrange);
     println!(
         "  (a) SetParagraphStyle ：mean {am:.2} p50 {a50:.2} p95 {a95:.2} ms（觸發 rebuild_derived）"
     );
@@ -453,6 +478,9 @@ fn run_workload(label: &str, bytes: Vec<u8>, rounds: usize) -> (f64, f64) {
     println!("  (e) 零編輯 save_docx() ：mean {em:.2} p50 {e50:.2} p95 {e95:.2} ms");
     println!(
         "  (f) InsertBreak(Page) ：mean {fm:.2} p50 {f50:.2} p95 {f95:.2} ms（t_8f027c1b 起 structural=true ⇒ rebuild_derived；每輪計時後 undo 還穩態）"
+    );
+    println!(
+        "  (g) DeleteRange(同段) ：mean {gm:.2} p50 {g50:.2} p95 {g95:.2} ms（t_960ab0f8 起同段局部刪除兩分支 structural=true ⇒ rebuild_derived；每輪計時後 undo 還穩態）"
     );
     (pages as f64, a95)
 }
