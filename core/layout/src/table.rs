@@ -1396,11 +1396,7 @@ pub fn layout_table(
                             // 圖片＝atomic block：帶高 ceil(h/line_h)（至少 1，
                             // 鉗上限 S1-4）；寬只縮不放大（超出可用寬＝老實鉗進
                             // 格寬，不虛構溢出）。
-                            let h_clamped = if h_pt.is_finite() {
-                                h_pt.max(0.0)
-                            } else {
-                                0.0
-                            };
+                            let h_clamped = if h_pt.is_finite() { h_pt.max(0.0) } else { 0.0 };
                             let w_clamped = if w_pt.is_finite() {
                                 w_pt.min(inner_w).max(1.0)
                             } else {
@@ -1666,8 +1662,7 @@ fn compute_row_heights(tl: &mut TableLayout, input: &TableInput) {
         .enumerate()
         .flat_map(|(r, rg)| {
             rg.cells.iter().filter_map(move |g| {
-                matches!(g.merge, Some((_, true)))
-                    .then_some((r, g.block_end_row, g.content_bands))
+                matches!(g.merge, Some((_, true))).then_some((r, g.block_end_row, g.content_bands))
             })
         })
         .collect();
