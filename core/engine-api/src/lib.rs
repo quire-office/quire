@@ -268,6 +268,77 @@ static R1D_NOTE_LAYOUT_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 /// R1-d 刀 3 量測探針：`layout_entry` 實跑（memo 未命中）次數。
 static R1D_NOTE_LAYOUT_BUILT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// R1-d 刀 3：[`Engine::build_note_entries`] 的**輸入指紋**（整支搬運閘門的
+/// 判準）。正當性與刀 1／刀 2 同構：`build_note_entries` 是這些輸入的**純函數**
+/// （無 IO、無環境全域可變態，唯一環境依賴＝`K6_AUTO_PITCH_BUGGY` 已入鍵），
+/// 逐軸 `PartialEq` 全等 ⇒ 重跑必然逐位元組還回同一組產物 ⇒ 直接沿用前一次
+/// 產物（＝搬運）。任一軸對不上 ⇒ 保守全量重跑。
+///
+/// 鍵的完備性論證（逐行走 `build_note_entries` 的輸入面，一個不漏）：
+/// * `anchors`／`end_anchors`＝`collect_anchors(_of)` 對發射投影的唯一消費輸出。
+///   `collect_anchors` 吃整份 `paras_eff`，但本函式對 `paras_eff` 的**全部**消費
+///   只有三處：两条 `collect_*`（輸出＝本鍵的錨點清單）與 `note_chain` 查
+///   錨點 run 樣式（輸出＝`mark_styles`／`end_mark_styles`，同樣入鍵）。
+///   ⇒ 「錨點清單＋記號樣式全等」就等於「`paras_eff` 對本函式的全部貢獻全等」，
+///   不需要克隆 15,934 段正文（bug65649 實測那一克隆 7ms）。
+/// * `mark_styles`（含 `note_chain` 的 `unwrap_or(def_size)` 路徑）＋`def_size`
+///   涵蓋級聯取樣的字級兜底軸。
+/// * `foot_notes`／`end_notes`／`settings`＝`word/footnotes.xml`／
+///   `word/endnotes.xml`／`word/settings.xml` 的 canonical 投影（註本體文字、
+///   型別、逐欄編號設定的文件層）。
+/// * `sect_foot_pr`／`sect_end_pr`＝`sectPr/w:footnotePr`／`w:endnotePr` 逐節
+///   覆寫（H2／F3b 編號消費的第二層）。run 4 的**存在性守門**使未宣告該元素名
+///   的檔（bug65649：`grep -o` 實測 `footnotePr`／`endnotePr` 各 0 次）免付
+///   整份 `document.xml` 的 quick-XML 全掃——本鍵只存守門放行與否＋解析產物。
+/// * `para_sec`＝逐節編號域（`numRestart=eachSect`／節級覆寫查表）。
+/// * `styles_xml`／`theme_xml`／`rels_xml`＝級聯真值源明文（`style_table` 與
+///   `ThemeFonts::from_parts` 的唯一來源；`styles_referenced` 吃 rels）。本庫
+///   搬運紀律一律**精確相等**（比照 `TableLayout::same_layout_input`／
+///   `seed_break_cache`），故存明文而非摘要——伪碰撞零機會。
+/// * `content_w`／`end_w`＝級聯與排布的寬軸（`content_w_pt()`／
+///   `end_content_w_pt()` 的輸出值；兩者都是純函數輸出，存輸出即涵蓋其輸入）。
+/// * `auto_pitch_buggy`＝`K6_AUTO_PITCH_BUGGY` 開關快照（`cascade_note_entries`
+///   的校準臂守門；進程內 const，入鍵只為「開關若被翻動指紋必變」的防禦）。
+///
+/// f32 一律 `==`（NaN 永不同值＝保守不搬，方向正確）。
+#[derive(Debug, PartialEq)]
+struct NoteCarryKey {
+    anchors: Vec<footnotes::Anchor>,
+    end_anchors: Vec<footnotes::Anchor>,
+    mark_styles: Vec<footnotes::MarkStyle>,
+    end_mark_styles: Vec<footnotes::MarkStyle>,
+    foot_notes: Vec<quire_ooxml::Note>,
+    end_notes: Vec<quire_ooxml::Note>,
+    settings: quire_ooxml::NoteSettings,
+    sect_foot_pr: Vec<Option<quire_ooxml::NotePr>>,
+    sect_end_pr: Vec<Option<quire_ooxml::NotePr>>,
+    para_sec: Vec<u32>,
+    styles_xml: Option<Vec<u8>>,
+    theme_xml: Option<Vec<u8>>,
+    rels_xml: Option<Vec<u8>>,
+    def_size: f32,
+    content_w: f32,
+    end_w: f32,
+    auto_pitch_buggy: bool,
+}
+
+/// R1-d 刀 3：級聯真值源的 theme part 定位（**逐口徑複刻**
+/// `quire_ooxml::theme::theme_part_bytes`：優取 `word/theme/theme1.xml`，
+/// 否則取首個 `word/theme/*.xml`）。刀 3 指紋的 theme 軸必須與級聯**讀的是同一份
+/// 明文**——寫死 `theme1.xml` 會在非慣例命名的 theme part 檔上錯搬，故連
+/// 回退順序一起複刻（本檔無法 import ooxml 私函式，複刻處附口徑來源）。
+fn note_theme_part<'a>(parts: &'a BTreeMap<String, Vec<u8>>) -> Option<&'a [u8]> {
+    let key = if parts.contains_key("word/theme/theme1.xml") {
+        Some("word/theme/theme1.xml")
+    } else {
+        parts
+            .keys()
+            .find(|k| k.starts_with("word/theme/") && k.ends_with(".xml"))
+            .map(String::as_str)
+    };
+    key.and_then(|k| parts.get(k)).map(Vec::as_slice)
+}
+
 pub struct Engine {
     doc: OoxmlDoc,
     layout: LayoutEngine,
@@ -318,6 +389,11 @@ pub struct Engine {
     end_note_anchors: Vec<footnotes::Anchor>,
     end_note_of_anchor: Vec<usize>,
     end_mark_styles: Vec<footnotes::MarkStyle>,
+    /// R1-d 刀 3：上一次 `build_note_entries` 的**輸入指紋**（整支搬運閘門）。
+    /// `None`＝尚未跑過任何一次全量建構（開檔第一次必走全量）。產物就是上面
+    /// 七個 `note_*`／`end_note_*`／`mark_styles` 欄位本身，故指紋命中即返還
+    /// 欄位、零重算（[`NoteCarryKey`] 有純函數與不可侵論證）。
+    note_key: Option<NoteCarryKey>,
     /// 節幾何全表（section id → 幾何）：頁首頁尾層的 `sec_geo` **只在檔案
     /// 宣告頁首頁尾時才有值**（無宣告＝空表），尾註頁的**末節**幾何不能靠
     /// 它——另存一份全表（純讀取派生，存檔路徑不經）。
@@ -557,6 +633,7 @@ impl Engine {
             end_note_anchors: Vec::new(),
             end_note_of_anchor: Vec::new(),
             end_mark_styles: Vec::new(),
+            note_key: None,
             sec_geo_all: d.sec_geo_all,
             para_sec: d.para_sec,
             shape_boxes: d.shape_boxes,
@@ -1550,6 +1627,10 @@ impl Engine {
         }
         self.build_note_entries();
         r1b_sub!("build_note_entries");
+        // R1-d 刀 3：`layout_entry` 尺 memo 每輪 recompute 開頭清空（記憶體
+        // 有界用——純函數復用 ⇒ 保留舊項在語意上永遠安全，界限只為記憶體；
+        // 3 條收斂輪落在同一次 recompute 內 ⇒ 重複排尺照樣命中）。
+        footnotes::clear_note_item_memo();
         if self.note_entries.is_empty() || self.note_anchors.is_empty() {
             // 零擾動快路徑：無註腳（或註腳全未被引用）⇒ 現況逐位元組不變。
             self.foot = footnotes::NoteLayout::default();
@@ -1624,6 +1705,148 @@ impl Engine {
         self.foot.reserves = applied;
     }
 
+    /// 刀 3 搬運閘門判準（[`NoteCarryKey`] 的守門實身）：上一次全量建構的
+    /// 輸入指紋 vs「本輪會餵進去的全部輸入」逐軸核對。**命中路徑零克隆**
+    /// （逐軸以借用比對：`Vec<Note>` 比對的是指紋側存量 vs `doc.notes` 現值，
+    /// 明文軸是 `Option<&[u8]>` 次串比較），未命中路徑由呼叫端走全量重跑。
+    ///
+    /// 代價實錄（勘測 `examples/r1d_note_probe.rs`＋剖面）：錨點重掃 0.5ms、
+    /// 記號樣式重算 ~0、節級 notePr 比對在存在性守門下 ~0.03ms（宣告檔才
+    /// 全掃）、明文軸比對（styles 2.5MB＋theme 7KB＋rels 1.5KB memcmp）<1ms
+    /// ⇒ 命中總代價 ~1ms 級，換掉 `build_note_entries` 實身的 6–48ms。
+    ///
+    /// 不可侵論證（指紋命中 ⇒ 沿用欄位是安全的）：全庫 grep 坐實七個產物欄位
+    /// （`note_anchors`／`note_entries`／`note_of_anchor`／`mark_styles`／
+    /// `end_note_anchors`／`end_note_entries`／`end_mark_styles`）在
+    /// `build_note_entries` 之外**只有讀取點、零寫入點**——指紋存的就是「上次
+    /// 產出這組欄位時的輸入」，欄位自那次以來不可能被別處改寫。
+    fn note_carry_hit(&self) -> bool {
+        // 回塞鎖：恆等不放行（每次全量重跑）＝燈 2 鑑別力來源。
+        if std::env::var_os("R1D_NOTE_CARRY_BUGGY").is_some() {
+            return false;
+        }
+        let Some(key) = self.note_key.as_ref() else {
+            return false; // 開檔第一次：無前次產物可搬。
+        };
+        let doc = &self.doc;
+        // 錨點＋記號樣式軸：以**本輪**輸入重算後與指紋比（這正是 `note_chain`
+        // 會吃的東西；算出的值相同 ⇒ 本輪 `note_chain` 輸出的該兩軸相同）。
+        // 指紋存的是 `note_chain` **篩後**產物（未解析到本體的引用不進鏈），
+        // 故本側同樣先按「Regular 註本體 id 集」過濾再比——兩側口徑逐字相同。
+        let paras_eff = self.eff_paragraphs();
+        let def_size = self.params.font_size_pt;
+        let regular_ids = |notes: &[quire_ooxml::Note]| -> Vec<i64> {
+            notes
+                .iter()
+                .filter(|n| n.kind == quire_ooxml::NoteKind::Regular)
+                .map(|n| n.id)
+                .collect::<Vec<_>>()
+        };
+        let foot_ids = regular_ids(&doc.notes.footnotes);
+        let foot_anchors: Vec<_> = footnotes::collect_anchors(paras_eff)
+            .into_iter()
+            .filter(|a| foot_ids.contains(&a.note_id))
+            .collect();
+        if foot_anchors != key.anchors {
+            return false;
+        }
+        let end_ids = regular_ids(&doc.notes.endnotes);
+        let end_anchors: Vec<_> = footnotes::collect_endnote_anchors(paras_eff)
+            .into_iter()
+            .filter(|a| end_ids.contains(&a.note_id))
+            .collect();
+        if end_anchors != key.end_anchors {
+            return false;
+        }
+        for (a, ms) in foot_anchors
+            .iter()
+            .zip(key.mark_styles.iter())
+            .chain(end_anchors.iter().zip(key.end_mark_styles.iter()))
+        {
+            if mark_style_of_run(
+                paras_eff.get(a.para).and_then(|p| p.runs.get(a.run)),
+                def_size,
+            ) != *ms
+            {
+                return false;
+            }
+        }
+        // 註本體／設定／節覆寫／編號域軸。
+        if doc.notes.footnotes != key.foot_notes || doc.notes.endnotes != key.end_notes {
+            return false;
+        }
+        if doc.notes.settings != key.settings || self.para_sec != key.para_sec {
+            return false;
+        }
+        if let Some(xml) = doc.parts.get("word/document.xml") {
+            if read_sections_note_pr(xml.as_slice()) != key.sect_foot_pr
+                || quire_ooxml::read_sections_endnote_pr(xml.as_slice()) != key.sect_end_pr
+            {
+                return false;
+            }
+        } else if !(key.sect_foot_pr.is_empty() && key.sect_end_pr.is_empty()) {
+            return false;
+        }
+        // 級聯真值源明文軸（精確相等，零摘要——本庫搬運紀律）。theme 軸走
+        // [`note_theme_part`]（與 ooxml 級聯讀 theme 的同一定位口徑，含非慣例
+        // 命名回退），兩側同函式 ⇒ 比對的必然是級聯真正吃進去的那份明文。
+        let same_part = |name: &str, stored: &Option<Vec<u8>>| -> bool {
+            stored.as_deref() == doc.parts.get(name).map(Vec::as_slice)
+        };
+        if note_theme_part(&doc.parts) != key.theme_xml.as_deref()
+            || !same_part("word/styles.xml", &key.styles_xml)
+            || !same_part("word/_rels/document.xml.rels", &key.rels_xml)
+        {
+            return false;
+        }
+        // 寬軸／尺軸／環境開關軸（存的是**消費值**，涵蓋其全部換算輸入）。
+        key.def_size == self.params.font_size_pt
+            && key.content_w == self.params.content_w_pt()
+            && key.end_w == self.end_content_w_pt()
+            && key.auto_pitch_buggy == std::env::var_os("K6_AUTO_PITCH_BUGGY").is_some()
+    }
+
+    /// 刀 3：全量重跑**之後**建造本輪輸入指紋（錨點／記號樣式直接取剛寫入的
+    /// 產物欄位——它們就是 `note_chain` 算出的那兩軸，零重複計算；其餘軸克隆
+    /// 進鍵）。只在未命中路徑呼叫（命中路徑零克隆）。
+    fn build_note_carry_key(&self) -> NoteCarryKey {
+        let doc = &self.doc;
+        let grab = |name: &str| -> Option<Vec<u8>> { doc.parts.get(name).cloned() };
+        let sect = |footnote: bool| -> Vec<Option<quire_ooxml::NotePr>> {
+            doc.parts
+                .get("word/document.xml")
+                .map(|xml| {
+                    if footnote {
+                        read_sections_note_pr(xml.as_slice())
+                    } else {
+                        quire_ooxml::read_sections_endnote_pr(xml.as_slice())
+                    }
+                })
+                .unwrap_or_default()
+        };
+        NoteCarryKey {
+            anchors: self.note_anchors.clone(),
+            end_anchors: self.end_note_anchors.clone(),
+            mark_styles: self.mark_styles.clone(),
+            end_mark_styles: self.end_mark_styles.clone(),
+            foot_notes: doc.notes.footnotes.clone(),
+            end_notes: doc.notes.endnotes.clone(),
+            settings: doc.notes.settings,
+            sect_foot_pr: sect(true),
+            sect_end_pr: sect(false),
+            para_sec: self.para_sec.clone(),
+            styles_xml: grab("word/styles.xml"),
+            // theme 軸存的是 [`note_theme_part`] 定位到的那份明文（含非慣例
+            // 命名回退）——與判準側同函式，比對的才是級聯真正吃進去的那份。
+            theme_xml: note_theme_part(&doc.parts).map(<[u8]>::to_vec),
+            rels_xml: grab("word/_rels/document.xml.rels"),
+            def_size: self.params.font_size_pt,
+            content_w: self.params.content_w_pt(),
+            end_w: self.end_content_w_pt(),
+            auto_pitch_buggy: std::env::var_os("K6_AUTO_PITCH_BUGGY").is_some(),
+        }
+    }
+
     /// 由 F1 資料層（`doc.notes`）＋級聯建構發射級條目與正文錨點。
     ///
     /// 編號＝正文引用序（1 起）；separator／continuationSeparator 型本體
@@ -1636,6 +1859,23 @@ impl Engine {
     // 刀 3 細相探針末個 r1b_nsub! 展開的計時點之後無人再讀（比照 `R1bProf::mark` 放行口徑）。
     #[allow(unused_assignments)]
     fn build_note_entries(&mut self) {
+        // R1-d 刀 3 整支搬運閘門（卡面規格：「註腳 part 未髒跳過
+        // `build_note_entries`」）。正當性＝[`NoteCarryKey`] 的純函數論證：
+        // 上一次產物的全部輸入軸逐軸 `PartialEq` 全等 ⇒ 重跑必然逐位元組還回
+        // 同一組七個欄位 ⇒ 整個函式直接返還（欄位本體就是上次的產物，從未被
+        // 中途改寫——見 [`Engine::note_carry_hit`] 的不可侵論證）。
+        //
+        // 回塞鎖 `R1D_NOTE_CARRY_BUGGY=1` ⇒ 閘門恆等不放行（每次全量重跑）＝
+        // 考卷 `r1d_note_carry` 燈 2 的鑑別力來源；同時停用 `layout_entry` 尺
+        // memo 與段落行索引（三處同一把鎖，速度鎖成組回塞）。
+        if self.note_carry_hit() {
+            R1D_NOTE_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if std::env::var_os("R1B_PROFILE").is_some() {
+                eprintln!("    [R1B·note] build_note_entries     CARRY（整支搬運，零重算）");
+            }
+            return;
+        }
+        R1D_NOTE_BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // R1-d 刀 3 細相探針（未設 `R1B_PROFILE` 時零行為變動）。
         // HOTFIX-R1B 鐵律：計時一律經 `r1b_now()`／`r1b_ms_since()`（wasm32 零 Instant）。
         let r1b_prof = std::env::var_os("R1B_PROFILE").is_some();
@@ -1701,6 +1941,9 @@ impl Engine {
         self.end_note_entries = end_entries;
         self.end_note_of_anchor = end_of_anchor;
         self.end_mark_styles = end_marks;
+        // R1-d 刀 3：全量重跑落地後立刻記帳本輪輸入指紋（下一次 recompute 的
+        // 搬運依據）。放在函式尾＝產物欄位已寫入，指紋建造者直接取用零重算。
+        self.note_key = Some(self.build_note_carry_key());
     }
 
     /// 尾註編號消費：`settings.endnote` ＋逐節 `sectPr/w:endnotePr` 逐欄合併
@@ -3386,6 +3629,15 @@ impl Engine {
         )
     }
 
+    /// R1-d 刀 3：`layout_entry` 尺 memo 探針 `(實跑, 命中)`——bench／考卷
+    /// 記帳收斂輪間的搬運命中率（3 條收斂輪同三元組 ⇒ 正常態命中 ≥2/3）。
+    pub fn note_memo_probe() -> (u64, u64) {
+        (
+            R1D_NOTE_LAYOUT_BUILT.load(std::sync::atomic::Ordering::Relaxed),
+            R1D_NOTE_LAYOUT_HITS.load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
     /// R1-d 探針歸零（AtomicU64，跨考卷平行安全）。
     pub fn reset_derive_probe() {
         quire_layout::reset_break_probe();
@@ -3394,6 +3646,8 @@ impl Engine {
             &R1D_SLOT_REUSED,
             &R1D_NOTE_BUILT,
             &R1D_NOTE_SKIPPED,
+            &R1D_NOTE_LAYOUT_BUILT,
+            &R1D_NOTE_LAYOUT_HITS,
         ] {
             c.store(0, std::sync::atomic::Ordering::Relaxed);
         }
@@ -8306,20 +8560,34 @@ fn note_chain(
         entries.push(e.clone());
         note_of_anchor.push(idx);
         // 記號樣式：取該 anchor run 的級聯有效值（上標尺度/顏色/族）。
-        let run = paras_eff.get(a.para).and_then(|p| p.runs.get(a.run));
-        let color = run.and_then(|r| r.color).unwrap_or(DEFAULT_TEXT_COLOR_ARGB);
-        let size = run.and_then(|r| r.size_pt).unwrap_or(def_size);
-        let family = run
-            .and_then(|r| select_text_family(r.effective_fonts.as_ref(), ""))
-            .clone();
-        mark_styles.push(footnotes::MarkStyle {
-            size_pt: size,
-            color_argb: color,
-            family,
-        });
+        // R1-d 刀 3：抽成 [`mark_style_of_run`]——刀 3 的搬運指紋要用**同一份**
+        // 實作算出「記號樣式」這一軸（兩套口徑＝漂移風險，本庫鐵律禁止）。
+        mark_styles.push(mark_style_of_run(
+            paras_eff.get(a.para).and_then(|p| p.runs.get(a.run)),
+            def_size,
+        ));
         kept.push(a.clone());
     }
     (kept, entries, note_of_anchor, mark_styles)
+}
+
+/// 錨點記號的發射樣式（[`note_chain`] 與刀 3 搬運指紋的**共用實身**）。
+///
+/// 刀 3 的整支搬運閘門要把「記號樣式」當指紋的一軸，判準必須與實際產出那軸
+/// 用的是同一份算式——若各寫一份，兩側漂移會讓指紋在該變時判成不變（錯搬）。
+/// 故本函式是單一行為：`note_chain` 逐錨點呼叫它填 `mark_styles`，指紋建造者
+/// 逐錨點呼叫它填 `NoteCarryKey.mark_styles`。
+fn mark_style_of_run(run: Option<&quire_ooxml::Run>, def_size: f32) -> footnotes::MarkStyle {
+    let color = run.and_then(|r| r.color).unwrap_or(DEFAULT_TEXT_COLOR_ARGB);
+    let size = run.and_then(|r| r.size_pt).unwrap_or(def_size);
+    let family = run
+        .and_then(|r| select_text_family(r.effective_fonts.as_ref(), ""))
+        .clone();
+    footnotes::MarkStyle {
+        size_pt: size,
+        color_argb: color,
+        family,
+    }
 }
 
 /// 顯示列表項的穩定排序：非文字項（填色/框線）同鍵保持原序且恆在前；

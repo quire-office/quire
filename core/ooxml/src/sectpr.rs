@@ -321,23 +321,16 @@ pub fn read_sections_endnote_pr(xml: &[u8]) -> Vec<Option<NotePr>> {
 /// * 回 `true` ⇒ 可能有（含偽阳性）⇒ 照舊全掃。偽阳性只多花一次全掃，
 ///   不改變任何輸出——保守方向正確。
 fn sections_declare_note_pr(xml: &[u8], footnote: bool) -> bool {
-    let needle: &[u8] = if footnote {
-        b"footnotePr"
-    } else {
-        b"endnotePr"
-    };
-    if needle.len() > xml.len() {
-        return false;
+    let needle: &str = if footnote { "footnotePr" } else { "endnotePr" };
+    // 非 UTF-8 明文（理論上不該出現在 OOXML，但解析層是容錯口徑）⇒ 回 true
+    // 走舊全掃，保守方向正確。UTF-8 驗證對純 ASCII 的 XML 是線性且極快
+    // （ASCII 段有加速），實測遠低於省下的 quick-XML 全掃。
+    match std::str::from_utf8(xml) {
+        // `str::find` 對字串樣板走 memchr（SIMD 首字節掃描）——12.5MB 級
+        // document.xml 的找名掃描由此從「逐字節迴圈」收成一次向量化的 memcmp。
+        Ok(hay) => hay.find(needle).is_some(),
+        Err(_) => true,
     }
-    let first = needle[0];
-    let mut i = 0usize;
-    while i + needle.len() <= xml.len() {
-        if xml[i] == first && &xml[i..i + needle.len()] == needle {
-            return true;
-        }
-        i += 1;
-    }
-    false
 }
 
 /// [`read_sections_note_pr`]／[`read_sections_endnote_pr`] 共用：`footnote`

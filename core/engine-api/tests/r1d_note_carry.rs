@@ -38,21 +38,7 @@
 //! 無損零回退（本卡最高優先）由 K29 系列 `byte_identical`／roundtrip corpus
 //! 399/399 承擔，本卷只補「增量態 ≡ 全量態」的版面級同形。
 
-use quire_engine::{DocPos, DocRange, Engine, Mutation, SubDocTarget};
-use std::path::Path;
-
-fn fixture_dir() -> std::path::PathBuf {
-    let candidate = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/poi");
-    if candidate.join("test-data_document_bug65649.docx").is_file() {
-        return candidate;
-    }
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../corpus/poi")
-}
-
-fn bug65649_bytes() -> Vec<u8> {
-    let p = fixture_dir().join("test-data_document_bug65649.docx");
-    std::fs::read(&p).unwrap_or_else(|e| panic!("讀測試檔失敗 {p:?}：{e}"))
-}
+use quire_engine::{DocPos, Engine, Mutation, SubDocTarget};
 
 const BUG65649: &[u8] = include_bytes!("../../../corpus/poi/test-data_document_bug65649.docx");
 
@@ -69,10 +55,7 @@ fn display_lists(engine: &Engine) -> Vec<String> {
 
 /// 找一個**不碰任何註腳錨點**的正文段（其 `cp:0` 打字不會推动任何錨點）。
 fn para_far_from_note_anchors(engine: &Engine) -> usize {
-    let anchors: Vec<usize> = engine
-        .debug_note_anchor_paras()
-        .into_iter()
-        .collect();
+    let anchors: Vec<usize> = engine.debug_note_anchor_paras().into_iter().collect();
     for para in (anchors.len() + 50)..engine.paragraph_count() {
         if anchors.iter().any(|a| a.abs_diff(para) <= 1) {
             continue;
@@ -164,9 +147,7 @@ fn lamp1a_isomorphism_on_note_free_edit() {
 #[test]
 fn lamp1b_isomorphism_on_note_body_edit() {
     let probe = Engine::from_docx_bytes(BUG65649).expect("開檔失敗");
-    let id = probe
-        .debug_first_note_id()
-        .expect("bug65649 應有註腳本體") as i32;
+    let id = probe.debug_first_note_id().expect("bug65649 應有註腳本體") as i32;
     assert_isomorphic_to_full_reopen("註腳本體打字（註腳髒態）", move |e| {
         edit_note_body(e, id);
     });
@@ -203,9 +184,7 @@ fn lamp2_untouched_notes_take_the_carry_path() {
 #[test]
 fn lamp3_dirty_note_source_rebuilds_and_shows() {
     let probe = Engine::from_docx_bytes(BUG65649).expect("開檔失敗");
-    let id = probe
-        .debug_first_note_id()
-        .expect("bug65649 應有註腳本體") as i32;
+    let id = probe.debug_first_note_id().expect("bug65649 應有註腳本體") as i32;
     let before_lists = display_lists(&probe);
 
     let mut engine = Engine::from_docx_bytes(BUG65649).expect("開檔失敗");
@@ -246,5 +225,88 @@ fn lamp4_workload_reserve_table_is_non_trivial() {
     assert!(
         anchors >= 3,
         "bug65649 註腳錨點數 {anchors} 太少（本刀需要多錨點檔才有意義）"
+    );
+}
+
+/// 燈 5a（**錨點軸髒向鎖**，run 5 加）：在**掛著註腳錨點**的段內 cp:0 打字 ⇒
+/// 該錨點的 `cp_before` 平移 ⇒ 搬運指紋的錨點軸必變 ⇒ 必實跑重建。
+///
+/// 為什麼要單獨一盞：燈 3 打的是「註腳本體」（`doc.notes` 那一軸），本盞打的是
+/// **正文側**的錨點位置軸——刀 3 指紋的錨點清單＋記號樣式兩軸正是為它而生。
+/// 若指紋漏了錨點軸，編輯態會沿用「錨點還在原位」的舊記號座標 ⇒ 本盞抓得到。
+#[test]
+fn lamp5a_anchor_shift_rebuilds() {
+    let probe = Engine::from_docx_bytes(BUG65649).expect("開檔失敗");
+    let anchors = probe.debug_note_anchor_paras();
+    assert!(
+        anchors.len() >= 3,
+        "本盞需要多錨點 workload（實得 {}）",
+        anchors.len()
+    );
+    // 取一個「前面還有字可塞」的錨點段（cp:0 打字才會把錨點往後推）。
+    let para = *anchors
+        .iter()
+        .find(|&&p| probe.debug_para_char_len(p) >= 8)
+        .expect("找不到可供 cp:0 插入的錨點段");
+
+    let mut engine = Engine::from_docx_bytes(BUG65649).expect("開檔失敗");
+    Engine::reset_derive_probe();
+    let before = Engine::derive_probe_snapshot();
+    engine
+        .apply_mutation(Mutation::InsertText {
+            target: SubDocTarget::Body,
+            pos: DocPos { para, cp: 0 },
+            text: "推".to_string(),
+            style_override: None,
+        })
+        .unwrap_or_else(|e| panic!("錨點段 {para} cp:0 打字失敗：{e}"));
+    let after = Engine::derive_probe_snapshot();
+    let note_built_delta = after.4 - before.4;
+    let note_skipped_delta = after.5 - before.5;
+    assert!(
+        note_built_delta >= 1,
+        "錨點被推後之後，註腳產物必實跑重建（實得 built={note_built_delta} skipped={note_skipped_delta}）——\
+         指紋未涵蓋錨點位置軸＝錯搬（編輯態顯示的是錨點還在原位的舊記號）"
+    );
+}
+
+/// 燈 5b（**欠債燈**，`#[ignore]`）：燈 5a 同一編輯點的 byte 級同形斷言。
+///
+/// **本盞不是本刀病灶——run 5 實證為先於刀 3 存在的缺陷，故依庫內欠債燈紀律
+/// 掛 `#[ignore]` 老實記帳，不自行投藥**（比照 `r1d_break_carry` 燈 4 先例：
+/// 該欠債燈後來由 t_8f027c1b 修復並解 ignore）。
+///
+/// 實錄（run 5）：編輯態與存檔重開態在第 1 頁分歧——掛號段（`3.1.` 開頭）在
+/// 編輯態被**融成一整條 run**（`"推3.1.Цена Контракта…"`，x=85.05），重開態則
+/// 正確分成 marker `"推3.1."`（x=85.05）＋正文（x=141.35，懸掛縮排）。
+/// 即「編號 marker 投影與懸掛縮排 x」在**增量打字臂**上丟失。
+///
+/// 定性的兩條鐵證（與刀 3 無關）：
+/// 1. `R1D_NOTE_CARRY_BUGGY=1`（三處速度機構全滅：搬運閘門＋段落行索引＋尺
+///    memo）⇒ 本盞**同紅**、紅點逐字相同 ⇒ 刀 3 的任何一條臂都不在因果路徑上。
+/// 2. 本分支 diff（`46e8d0c..HEAD`）對增量打字臂的關鍵字 `replace_paragraph_text`
+///    ／`compute_markers` **零命中**（實測 `git diff | grep -c` ＝ 0）。
+/// ⇒ 病灶在 `apply_mutation` 非結構臂的「文字回填＋編號 marker 重投影」面
+/// （`mutation.rs` 屬本卡禁區，未動一字）。已開單交 PM 路由，修復後解 ignore。
+#[test]
+#[ignore = "欠債燈：InsertText 增量臂丟失編號 marker 投影＋懸掛縮排 x（先於刀 3 存在，非本刀病灶；見文件注）"]
+fn lamp5b_anchor_shift_isomorphism_debt() {
+    let probe = Engine::from_docx_bytes(BUG65649).expect("開檔失敗");
+    let para = *probe
+        .debug_note_anchor_paras()
+        .iter()
+        .find(|&&p| probe.debug_para_char_len(p) >= 8)
+        .expect("找不到可供 cp:0 插入的錨點段");
+    assert_isomorphic_to_full_reopen(
+        "錨點段 cp:0 打字（編號 marker 增量臂欠債）",
+        move |e| {
+            e.apply_mutation(Mutation::InsertText {
+                target: SubDocTarget::Body,
+                pos: DocPos { para, cp: 0 },
+                text: "推".to_string(),
+                style_override: None,
+            })
+            .unwrap_or_else(|err| panic!("錨點段 {para} cp:0 打字失敗：{err}"));
+        },
     );
 }

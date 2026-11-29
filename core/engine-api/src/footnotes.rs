@@ -580,12 +580,17 @@ pub fn layout_notes_with_tables(
     let mut marks: Vec<Vec<AnchorMark>> = vec![Vec::new(); pages.len()];
     // 刀 3：段落行索引——每輪建一次（O(總行數)），錨點定位從「每錨點全掃
     // 全頁全行」收成「查自己那段」。語意逐位元組複刻 `find_anchor_line`
-    // （見 [`AnchorLineIndex`]）。回塞鎖 `R1D_NOTE_CARRY_BUGGY=1` ⇒ 不建索引，
-    // 每個錨點走舊全掃口徑（速度鎖的鑑別對照）。
+    // （見 [`AnchorLineIndex`]）。回塞鎖 `R1D_NOTE_CARRY_BUGGY=1` ⇒ **不建索引**
+    // （`None`＝每個錨點走 `find_anchor_line` 舊全掃口徑＝速度鎖的鑑別對照）。
+    //
+    // 取捨老實記帳（run 5 讀碼修正）：回塞態必須是 `None` 而不是「空索引」——
+    // 空索引會讓每個錨點 `find()` 回 `None`、註腳整體消失，那是**行為改變**
+    // 而非「變慢」，會把本該兩態全綠的正確性鎖（byte 級同形）一併弄紅，
+    // 速度鎖與正確性鎖就不再正交（本庫 BUGGY 鎖紀律：回塞只撤速度、不動語意）。
     let idx = if std::env::var_os("R1D_NOTE_CARRY_BUGGY").is_some() {
-        AnchorLineIndex::default()
+        None
     } else {
-        AnchorLineIndex::build(pages)
+        Some(AnchorLineIndex::build(pages))
     };
     r1b_nsub!("anchor index");
     for (ai, a) in anchors.iter().enumerate() {
@@ -600,7 +605,7 @@ pub fn layout_notes_with_tables(
         //     `anchor_mark`——兩者規則必須逐位元組相同，故只有一份實作）。
         let hit = anchor_mark_inner(
             pages,
-            Some(&idx),
+            idx.as_ref(),
             info,
             a,
             cp_end,
@@ -687,9 +692,7 @@ struct MemoKey {
 
 impl PartialEq for MemoKey {
     fn eq(&self, o: &Self) -> bool {
-        self.entry == o.entry
-            && self.band_pt == o.band_pt
-            && self.avail_pt == o.avail_pt
+        self.entry == o.entry && self.band_pt == o.band_pt && self.avail_pt == o.avail_pt
     }
 }
 
@@ -750,10 +753,12 @@ fn layout_entry_memo(entry: &NoteEntry, band_pt: f32, avail_pt: f32) -> NoteItem
     let h = memo_hash(&key);
     let hit = NOTE_ITEM_MEMO.with(|c| {
         let m = c.borrow();
-        m.get(&h).and_then(|b| b.iter().find(|(k, _)| *k == key)).map(|(_, it)| {
-            crate::R1D_NOTE_LAYOUT_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            it.clone()
-        })
+        m.get(&h)
+            .and_then(|b| b.iter().find(|(k, _)| *k == key))
+            .map(|(_, it)| {
+                crate::R1D_NOTE_LAYOUT_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                it.clone()
+            })
     });
     if let Some(it) = hit {
         return it;
@@ -937,7 +942,16 @@ pub fn anchor_mark(
     style: Option<&MarkStyle>,
     body_size_pt: f32,
 ) -> Option<(usize, AnchorMark)> {
-    anchor_mark_inner(pages, None, info, anchor, cp_end, number, style, body_size_pt)
+    anchor_mark_inner(
+        pages,
+        None,
+        info,
+        anchor,
+        cp_end,
+        number,
+        style,
+        body_size_pt,
+    )
 }
 
 /// R1-d 刀 3：「段落 → 該段各行 (頁序, 行序, 行首 cp, 行 cp 數)」索引。
@@ -958,10 +972,8 @@ pub struct AnchorLineIndex {
 
 impl AnchorLineIndex {
     pub fn build(pages: &[quire_layout::Page]) -> Self {
-        let mut by_para: std::collections::BTreeMap<
-            usize,
-            Vec<(usize, usize, usize, usize)>,
-        > = std::collections::BTreeMap::new();
+        let mut by_para: std::collections::BTreeMap<usize, Vec<(usize, usize, usize, usize)>> =
+            std::collections::BTreeMap::new();
         let n = pages.len();
         for page in pages {
             let pi = page.index.min(n.saturating_sub(1));
