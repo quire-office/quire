@@ -12,9 +12,9 @@ use quire_layout::{
 };
 use quire_ooxml::{
     diff_zip_structure, parse, parse_header_footer_part_with_fonts, read_even_and_odd_headers,
-    read_rels, read_sections_header_footer, read_sections_note_pr, read_sections_per_paragraph,
-    resolve_relationship, LineSpacing, OoxmlDoc, OoxmlError, ParaStyle, RunFonts, SlotRefs,
-    StyleTable, ThemeColors, ThemeFonts, ZipDiff,
+    read_rels, read_sections_note_pr, read_sections_pair, resolve_relationship, LineSpacing,
+    OoxmlDoc, OoxmlError, ParaStyle, RunFonts, SectionHeaderFooter, SlotRefs, StyleTable,
+    ThemeColors, ThemeFonts, ZipDiff,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -277,6 +277,16 @@ static R1E_CHART_GATE_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic:
 /// 否則守門就是在吃掉 F1 的發射（燈 1 同形鎖會紅，但只有本欄能區分
 /// 「守門從沒放行過」與「守門放行對了」）。
 static R1E_CHART_GATE_BUILT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// R1-e 刀 2 量測探針：派生層**共用單趟 `Scan`** 的次數（一次 `scan_sections`
+/// 同時供出逐段落 section 與頁首頁尾宣告 ⇒ 每輪 rebuild 少掃一次 12MiB
+/// `document.xml`）。考卷 `r1e_sections_pair_scan` 燈 2 以本欄增量 >0 證明
+/// 共用路徑真的被走到（防恆真假綠）。
+static R1E_SECTIONS_SHARED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// R1-e 刀 2 量測探針：派生層**舊路徑（兩趟全檔掃）**的次數。燈 2（共用路徑
+/// 必達鎖）以「正常態本欄增量恆 0」鎖兩臂互斥，回塞態（撤共用臂）必須落在
+/// 本欄——才能區分「共用路徑根本沒被接上」與「共用路徑接對了」。
+static R1E_SECTIONS_DOUBLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// R1-d 刀 3：[`Engine::build_note_entries`] 的**輸入指紋**（整支搬運閘門的
 /// 判準）。正當性與刀 1／刀 2 同構：`build_note_entries` 是這些輸入的**純函數**
@@ -763,55 +773,74 @@ impl Engine {
         // 佔位值供級聯前的可用寬／params 使用；級聯後以主要宣告行高重錨。
         let (grid_line_h, _) = refine_band_h(doc_grid_h, refine);
         let n_paras = proj.paragraphs.len();
-        let sections: Vec<SectionSpec> = parts
-            .get("word/document.xml")
-            .map(|xml| {
-                read_sections_per_paragraph(xml, n_paras)
-                    .into_iter()
-                    .map(|s| {
-                        let (w, h, top, bottom, left, right) = match paper {
-                            Some(p) => (
-                                p.page_w_pt,
-                                p.page_h_pt,
-                                p.margin_top_pt.unwrap_or(s.geo.margin_top_pt),
-                                p.margin_bottom_pt.unwrap_or(s.geo.margin_bottom_pt),
-                                p.margin_left_pt.unwrap_or(s.geo.margin_left_pt),
-                                p.margin_right_pt.unwrap_or(s.geo.margin_right_pt),
-                            ),
-                            None => (
-                                s.geo.page_w_pt,
-                                s.geo.page_h_pt,
-                                s.geo.margin_top_pt,
-                                s.geo.margin_bottom_pt,
-                                s.geo.margin_left_pt,
-                                s.geo.margin_right_pt,
-                            ),
-                        };
-                        SectionSpec {
-                            id: s.id,
-                            geo: SectionGeometry {
-                                page_w_pt: w,
-                                page_h_pt: h,
-                                margin_top_pt: top,
-                                margin_bottom_pt: bottom,
-                                margin_left_pt: left,
-                                margin_right_pt: right,
-                                landscape: s.geo.landscape,
-                                continuous: s.geo.continuous,
-                                // L1-columns：ooxml→layout 逐欄對應（分層：兩側
-                                // SectionCols 同構雙定義，此處是唯一接線點）。
-                                cols: quire_layout::SectionCols {
-                                    num: s.geo.cols.num,
-                                    space_pt: s.geo.cols.space_pt,
-                                    col_w_pt: s.geo.cols.col_w_pt,
-                                    col_space_pt: s.geo.cols.col_space_pt,
-                                },
-                            },
-                        }
-                    })
-                    .collect()
+        // R1-e 刀 2：逐段落 section 與頁首頁尾宣告**共用同一趟 `scan_sections`**
+        // （`read_sections_pair`）。舊形＝這裡掃一次（`read_sections_per_paragraph`）、
+        // `build_hf_layer` 內部再掃一次（`read_sections_header_footer`），對同一份
+        // 12.0MiB `document.xml` 各付 19.0–19.5ms。共用態等值性是構造性的：兩張
+        // 表各自就是舊公函式的實身消費器（見 `sectpr::read_sections_pair` 注），
+        // `Scan` 只讀。回塞鎖（燈 3 鑑別力）：`R1E_SECTIONS_PAIR_BUGGY=1`＝刷回
+        // 舊的兩趟全檔掃，由 `scripts/r1e_sections_pair_buggy_replay.sh` 在**外部**
+        // export，本檔內不設 env（比照 `R1E_CHART_GATE_BUGGY` 紀律）。
+        let pair_buggy = std::env::var_os("R1E_SECTIONS_PAIR_BUGGY").is_some();
+        let (sec_rows, hf_decls): (Vec<quire_ooxml::SectionSpec>, Vec<SectionHeaderFooter>) =
+            match parts.get("word/document.xml") {
+                None => (Vec::new(), Vec::new()),
+                Some(xml) if pair_buggy => {
+                    R1E_SECTIONS_DOUBLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    (
+                        quire_ooxml::read_sections_per_paragraph(xml, n_paras),
+                        quire_ooxml::read_sections_header_footer(xml),
+                    )
+                }
+                Some(xml) => {
+                    R1E_SECTIONS_SHARED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    read_sections_pair(xml, n_paras)
+                }
+            };
+        let sections: Vec<SectionSpec> = sec_rows
+            .into_iter()
+            .map(|s| {
+                let (w, h, top, bottom, left, right) = match paper {
+                    Some(p) => (
+                        p.page_w_pt,
+                        p.page_h_pt,
+                        p.margin_top_pt.unwrap_or(s.geo.margin_top_pt),
+                        p.margin_bottom_pt.unwrap_or(s.geo.margin_bottom_pt),
+                        p.margin_left_pt.unwrap_or(s.geo.margin_left_pt),
+                        p.margin_right_pt.unwrap_or(s.geo.margin_right_pt),
+                    ),
+                    None => (
+                        s.geo.page_w_pt,
+                        s.geo.page_h_pt,
+                        s.geo.margin_top_pt,
+                        s.geo.margin_bottom_pt,
+                        s.geo.margin_left_pt,
+                        s.geo.margin_right_pt,
+                    ),
+                };
+                SectionSpec {
+                    id: s.id,
+                    geo: SectionGeometry {
+                        page_w_pt: w,
+                        page_h_pt: h,
+                        margin_top_pt: top,
+                        margin_bottom_pt: bottom,
+                        margin_left_pt: left,
+                        margin_right_pt: right,
+                        landscape: s.geo.landscape,
+                        continuous: s.geo.continuous,
+                        // L1-columns：ooxml→layout 逐欄對應（分層：兩側
+                        // SectionCols 同構雙定義，此處是唯一接線點）。
+                        cols: quire_layout::SectionCols {
+                            num: s.geo.cols.num,
+                            space_pt: s.geo.cols.space_pt,
+                            col_w_pt: s.geo.cols.col_w_pt,
+                            col_space_pt: s.geo.cols.col_space_pt,
+                        },
+                    },
+                }
             })
-            .unwrap_or_default();
+            .collect();
         // 基準 params：字級/行距吃級聯文件基準（無級聯＝12pt×1.4 後備不變），
         // 再覆寫首 section 的頁面欄位，讓「無 section 段落」與 shells 讀
         // params() 時也拿到文件實際尺寸。
@@ -1283,7 +1312,7 @@ impl Engine {
         // 頁首頁尾層（t_b39f108b）：sectPr 宣告＋rels 查表＋part 解析。
         // 全鏈純讀取派生——parts／bundle 一個位元組都不碰（round-trip 零影響）。
         let (hf, hf_parts, even_odd, sec_geo) =
-            build_hf_layer(parts, &sections, Some(&style_table), &theme);
+            build_hf_layer(parts, &sections, Some(&style_table), &theme, &hf_decls);
         // R1-e 標籤誠實化（未設 `R1B_PROFILE` 時零行為變動）：把 `build_hf_layer`
         // 單獨拆窗。bug65649 `headerReference`／`footerReference` 實測皆 **0**
         // （檔內無任何頁首頁尾宣告），若該窗仍吃掉可觀時間，代表成本不長在
@@ -3714,6 +3743,16 @@ impl Engine {
         )
     }
 
+    /// R1-e 刀 2：section 掃描路徑探針 `(共用單趟, 舊的兩趟全掃)`——考卷
+    /// `r1e_sections_pair_scan` 用它證明共用路徑真的被走到（共用態增量 >0）、
+    /// 回塞態落在舊欄（反向鑑別），口徑比照 [`Engine::chart_gate_probe`]。
+    pub fn sections_pair_probe() -> (u64, u64) {
+        (
+            R1E_SECTIONS_SHARED.load(std::sync::atomic::Ordering::Relaxed),
+            R1E_SECTIONS_DOUBLE.load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
     /// R1-d 探針歸零（AtomicU64，跨考卷平行安全）。
     pub fn reset_derive_probe() {
         quire_layout::reset_break_probe();
@@ -3726,6 +3765,8 @@ impl Engine {
             &R1D_NOTE_LAYOUT_HITS,
             &R1E_CHART_GATE_BUILT,
             &R1E_CHART_GATE_SKIPPED,
+            &R1E_SECTIONS_SHARED,
+            &R1E_SECTIONS_DOUBLE,
         ] {
             c.store(0, std::sync::atomic::Ordering::Relaxed);
         }
@@ -8844,6 +8885,14 @@ fn build_hf_layer(
     sections: &[SectionSpec],
     style_table: Option<&StyleTable>,
     theme: &ThemeColors,
+    // R1-e 刀 2：頁首頁尾宣告由呼叫端（`derive()`）經**共用單趟 `scan_sections`**
+    // （`quire_ooxml::read_sections_pair`）供入，本層不再自行對 `document.xml`
+    // 做第二次全檔 quick-XML 掃描。舊形＝本函式內部 `read_sections_header_footer
+    // (doc_xml)` 再掃一次（實測 19.0–19.5ms／12.0MiB）。等值條件是平凡的事實：
+    // `decls` 就是同一支 `read_sections_header_footer` 對同一份明文回傳的值
+    // （共用態＝`read_sections_pair` 的第二張表＝同一個 `header_footer_of`
+    // 消費器吃同一個 `Scan`；回塞態＝這裡的孿生直調），故本層其餘邏輯零改動。
+    decls_in: &[SectionHeaderFooter],
 ) -> HfLayer {
     // 主題字型表：與正文同一份 fontScheme，供頁首頁尾 part 的 `w:rFonts`
     // theme 引用在解析當下查表落地（ECMA-376 §17.3.2.26）。
@@ -8852,10 +8901,7 @@ fn build_hf_layer(
     for s in sections {
         sec_geo.entry(s.id).or_insert(s.geo);
     }
-    let Some(doc_xml) = parts.get("word/document.xml") else {
-        return Default::default();
-    };
-    let decls = read_sections_header_footer(doc_xml);
+    let decls = decls_in.to_vec();
     if decls.is_empty() {
         return Default::default();
     }

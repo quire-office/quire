@@ -226,10 +226,16 @@ struct Scan {
 /// 回傳清單長度 == `n_paragraphs`。檔案完全沒有 sectPr 時回傳空清單
 /// （呼叫端退回 `LayoutParams::default()`——後備語義，非硬編碼斷言）。
 pub fn read_sections_per_paragraph(xml: &[u8], n_paragraphs: usize) -> Vec<SectionSpec> {
+    per_paragraph_of(&scan_sections(xml), n_paragraphs)
+}
+
+/// [`read_sections_per_paragraph`] 的**共用 `Scan`** 版（R1-e 刀 2）：
+/// 對已掃好的 `Scan` 展開逐段落清單，語意與經 `scan_sections` 直入逐位元組
+/// 同值（同一支純函數，差別只是省掉重掃；見 [`read_sections_pair`]）。
+fn per_paragraph_of(scan: &Scan, n_paragraphs: usize) -> Vec<SectionSpec> {
     if n_paragraphs == 0 {
         return Vec::new();
     }
-    let scan = scan_sections(xml);
     if scan.boundaries.is_empty() && scan.body_sect.is_none() {
         return Vec::new(); // 無任何 section 資訊 → 呼叫端後備
     }
@@ -271,7 +277,12 @@ pub fn read_sections_per_paragraph(xml: &[u8], n_paragraphs: usize) -> Vec<Secti
 /// 已把檔尾段落歸給最後一個邊界節（同款回退），頁面的 section id 查找
 /// 自然命中該節的宣告——id 空間由逐段落清單單方定義，此處對齊。
 pub fn read_sections_header_footer(xml: &[u8]) -> Vec<SectionHeaderFooter> {
-    let scan = scan_sections(xml);
+    header_footer_of(&scan_sections(xml))
+}
+
+/// [`read_sections_header_footer`] 的**共用 `Scan`** 版（R1-e 刀 2）：語意與
+/// 經 `scan_sections` 直入逐位元組同值（同一支純函數，省掉的只是重掃）。
+fn header_footer_of(scan: &Scan) -> Vec<SectionHeaderFooter> {
     let mut out: Vec<SectionHeaderFooter> = Vec::new();
     for (_, id, a) in &scan.boundaries {
         out.push(clone_accum(a).into_hf(*id));
@@ -289,6 +300,33 @@ pub fn read_sections_header_footer(xml: &[u8]) -> Vec<SectionHeaderFooter> {
         inherit(&mut cur.footer, &prev_footer);
     }
     out
+}
+
+/// R1-e 刀 2：一次 `scan_sections` 同時產出**逐段落 section** 與**頁首頁尾
+/// 宣告**兩張表——engine 派生層（`derive()`）對同一份 `word/document.xml`
+/// 原本要付**兩次**全檔 quick-XML 掃描（`read_sections_per_paragraph` 與
+/// `build_hf_layer` 內的 `read_sections_header_footer` 各掃一次，bug65649
+/// 12.0MiB 實測 **19.0–19.5ms×2**），本函式把它們合成**一趟**。
+///
+/// 等值性是**構造性**的，不是約定的：兩個產物各自就是既有公函式的實身
+/// （[`per_paragraph_of`]／[`header_footer_of`]，兩支舊公函式已改為
+/// 「`scan_sections` ＋ 本對消費器」的串接，呼叫端行為逐位元組不變），
+/// 本函式只是把共用的前半段提取出來餵給同一個 `Scan`。`Scan` 全程只讀
+/// （消費器一律 `&Scan`＋`clone_accum`），不存在先消費者污染後消費者的可能。
+///
+/// 公開形態刻意收在最小：`Scan`／`Accum` **不外洩**（維持 private struct），
+/// 呼叫端只拿到兩張既有的公開型別清單 ⇒ 跨 crate API 零破口、零新增型別。
+/// 需要第三張表（節級 `notePr`）時另有 `read_sections_note_pr_of` 的既有
+/// 守門路徑（R1-d 刀 3），本函式不擴張職責。
+pub fn read_sections_pair(
+    xml: &[u8],
+    n_paragraphs: usize,
+) -> (Vec<SectionSpec>, Vec<SectionHeaderFooter>) {
+    let scan = scan_sections(xml);
+    (
+        per_paragraph_of(&scan, n_paragraphs),
+        header_footer_of(&scan),
+    )
 }
 
 /// 由 `word/document.xml` 明文解析逐 section 的 `w:footnotePr`（ECMA-376
