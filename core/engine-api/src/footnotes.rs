@@ -578,6 +578,16 @@ pub fn layout_notes_with_tables(
     }
     let mut per_page: Vec<Vec<usize>> = vec![Vec::new(); pages.len()];
     let mut marks: Vec<Vec<AnchorMark>> = vec![Vec::new(); pages.len()];
+    // 刀 3：段落行索引——每輪建一次（O(總行數)），錨點定位從「每錨點全掃
+    // 全頁全行」收成「查自己那段」。語意逐位元組複刻 `find_anchor_line`
+    // （見 [`AnchorLineIndex`]）。回塞鎖 `R1D_NOTE_CARRY_BUGGY=1` ⇒ 不建索引，
+    // 每個錨點走舊全掃口徑（速度鎖的鑑別對照）。
+    let idx = if std::env::var_os("R1D_NOTE_CARRY_BUGGY").is_some() {
+        AnchorLineIndex::default()
+    } else {
+        AnchorLineIndex::build(pages)
+    };
+    r1b_nsub!("anchor index");
     for (ai, a) in anchors.iter().enumerate() {
         let Some(&ni) = note_of_anchor.get(ai) else {
             continue;
@@ -588,8 +598,9 @@ pub fn layout_notes_with_tables(
         let cp_end = a.cp_before + a.cp_len;
         // (1) 定位：段內 cp 終點落在哪一頁的哪一行（記號口徑與尾註支路共用
         //     `anchor_mark`——兩者規則必須逐位元組相同，故只有一份實作）。
-        let hit = anchor_mark(
+        let hit = anchor_mark_inner(
             pages,
+            Some(&idx),
             info,
             a,
             cp_end,
@@ -643,6 +654,127 @@ pub fn layout_notes_with_tables(
 /// 一條註腳一行所佔帶數（ceil(行高/帶尺)，至少 1）。
 fn bands_per_line(line_h_pt: f32, band_pt: f32) -> u32 {
     (line_h_pt.max(1.0) / band_pt.max(1.0)).ceil().max(1.0) as u32
+}
+
+// ---------------- R1-d 刀 3：`layout_entry` 尺 memo ----------------
+//
+// `layout_entry` 是 `(entry, band_pt, avail_pt)` 的**純函數**（實身只讀這三個
+// 參數＋本模組常數，測量走 `TextMeasurer`＝無環境依賴、無全域態——本檔的
+// `env::var` 讀取點全在收斂迴圈／回塞鎖層，不在本函式路徑內）。收斂迴圈的
+// 3 條驗證輪以**完全相同的三元組**重排同一批條目（卡面鐵律「3 輪收斂本身
+// 合理勿動」＝迴圈不動，但同一個純函數不必跑 3 遍）：bug65649 實測
+// `layout_entry` 33ms／輪 × 3 輪、synth 16ms／輪 × 3 輪，全是重複工。
+//
+// memo 正當性：鍵＝`entry` 全值（id／number／body／style／number_label）＋
+// 帶尺＋可用寬，`PartialEq` 逐欄核對（f32 用 `==` ⇒ NaN 永不同值＝保守miss）。
+// 命中 ⇒ 輸出必然與重算逐位元組相同。回塞鎖 `R1D_NOTE_CARRY_BUGGY=1` ⇒
+// memo 停用（每輪老實重排），速度鎖的鑑別對照。
+//
+// 記憶體上界：本 memo 以「每次 recompute 前清空」＋「超量整批丟棄」雙重
+// 有界（純函數復用 ⇒ 保留舊項在語意上永遠安全，界限只為記憶體）。
+thread_local! {
+    static NOTE_ITEM_MEMO: std::cell::RefCell<
+        std::collections::HashMap<u64, Vec<(MemoKey, NoteItem)>>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// memo 鍵：`layout_entry` 的全部輸入（逐欄相等才算命中）。
+struct MemoKey {
+    entry: NoteEntry,
+    band_pt: f32,
+    avail_pt: f32,
+}
+
+impl PartialEq for MemoKey {
+    fn eq(&self, o: &Self) -> bool {
+        self.entry == o.entry
+            && self.band_pt == o.band_pt
+            && self.avail_pt == o.avail_pt
+    }
+}
+
+/// 鍵的快速散列（FNV-1a；只用于分桶，正確性由 [`MemoKey`] 的 `PartialEq` 擔）。
+fn memo_hash(k: &MemoKey) -> u64 {
+    fn mix(h: u64, bytes: &[u8]) -> u64 {
+        let mut h = h;
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100_0000_01b3);
+        }
+        h
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let e = &k.entry;
+    h = mix(h, &e.id.to_le_bytes());
+    h = mix(h, &(e.number as u64).to_le_bytes());
+    h = mix(h, e.number_label.as_bytes());
+    h = mix(h, e.body.as_bytes());
+    let st = &e.style;
+    h = mix(h, &st.size_pt.to_bits().to_le_bytes());
+    h = mix(h, &st.line_h_pt.to_bits().to_le_bytes());
+    h = mix(h, &st.color_argb.to_le_bytes());
+    h = mix(
+        h,
+        &[
+            st.bold as u8,
+            st.italic as u8,
+            st.underline as u8,
+            st.strike as u8,
+        ],
+    );
+    if let Some(u) = st.underline_kind.as_ref() {
+        h = mix(h, format!("{u:?}").as_bytes());
+    }
+    if let Some(f) = st.family.as_deref() {
+        h = mix(h, f.as_bytes());
+    }
+    h = mix(h, &k.band_pt.to_bits().to_le_bytes());
+    h = mix(h, &k.avail_pt.to_bits().to_le_bytes());
+    h
+}
+
+/// memo 過量時的整批丟棄上限（項數；bug65649 實測 6 條／頁集，synth 444 條，
+/// 16,384 遠大於單次派生所需，仍是有界）。
+const NOTE_MEMO_CAP: usize = 16_384;
+
+/// [`layout_entry`] 的 memo 版（語意＝[`layout_entry`]，逐位元組同輸出）。
+fn layout_entry_memo(entry: &NoteEntry, band_pt: f32, avail_pt: f32) -> NoteItem {
+    if std::env::var_os("R1D_NOTE_CARRY_BUGGY").is_some() {
+        return layout_entry(entry, band_pt, avail_pt);
+    }
+    let key = MemoKey {
+        entry: entry.clone(),
+        band_pt,
+        avail_pt,
+    };
+    let h = memo_hash(&key);
+    let hit = NOTE_ITEM_MEMO.with(|c| {
+        let m = c.borrow();
+        m.get(&h).and_then(|b| b.iter().find(|(k, _)| *k == key)).map(|(_, it)| {
+            crate::R1D_NOTE_LAYOUT_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            it.clone()
+        })
+    });
+    if let Some(it) = hit {
+        return it;
+    }
+    crate::R1D_NOTE_LAYOUT_BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let it = layout_entry(entry, band_pt, avail_pt);
+    NOTE_ITEM_MEMO.with(|c| {
+        let mut m = c.borrow_mut();
+        let total: usize = m.values().map(Vec::len).sum();
+        if total >= NOTE_MEMO_CAP {
+            m.clear();
+        }
+        m.entry(h).or_default().push((key, it.clone()));
+    });
+    it
+}
+
+/// 派生層每次重算註腳前呼叫：清空 `layout_entry` memo（記憶體有界用；
+/// 保留在語意上永遠安全——見本模組 memo 段的純函數論證）。
+pub fn clear_note_item_memo() {
+    NOTE_ITEM_MEMO.with(|c| c.borrow_mut().clear());
 }
 
 /// F2c：該頁註腳區可占的帶預算（負值夾 0）。
@@ -732,9 +864,11 @@ fn distribute_with_splits(
         queue.append(&mut pending);
         for &ni in &per_page[p] {
             if ni < entries.len() {
-                let lt = std::time::Instant::now();
-                let it = layout_entry(&entries[ni], g.band_pt, g.content_w_pt);
-                r1b_layout_ms += lt.elapsed().as_secs_f64() * 1000.0;
+                // HOTFIX-R1B 鐵律：計時經 r1b_now/r1b_ms_since（wasm32 恆零，
+                // 直 call Instant 會在 wasm panic——本行是 run 4 讀碼揪出的殘漏）。
+                let lt = crate::r1b_now();
+                let it = layout_entry_memo(&entries[ni], g.band_pt, g.content_w_pt);
+                r1b_layout_ms += crate::r1b_ms_since(lt);
                 r1b_layouted += 1;
                 queue.push_back((ni, it));
             }
@@ -803,8 +937,79 @@ pub fn anchor_mark(
     style: Option<&MarkStyle>,
     body_size_pt: f32,
 ) -> Option<(usize, AnchorMark)> {
+    anchor_mark_inner(pages, None, info, anchor, cp_end, number, style, body_size_pt)
+}
+
+/// R1-d 刀 3：「段落 → 該段各行 (頁序, 行序, 行首 cp, 行 cp 數)」索引。
+///
+/// `find_anchor_line` 對**每個**錨點線掃「全部頁 × 全部行」（503 頁 × ~8 行
+/// × 500 錨點 ⇒ 每輪 9ms×3，synth 實測）。本索引**每輪建一次**（O(總行數)，
+/// 逐行 `chars().count()` 的工與舊掃描完全相同，只是從「每錨點一遍」收成
+/// 「每遍一次」），之後每個錨點只查自己那段。
+///
+/// 語意逐位元組複刻 `find_anchor_line`：條目依（頁序, 行序）入列 ⇒「先出現
+/// 者贏」的取勝順序不變；`page.index.min(len−1)` 的蓋章口徑原樣保留；
+/// `cp == 0` 歸該段**首行**行首；區間判準 `start < cp <= start + line_cp`。
+#[derive(Default)]
+pub struct AnchorLineIndex {
+    /// para → （頁序（已 min 夾），頁內行序，行首 cp，行碼點數）。
+    by_para: std::collections::BTreeMap<usize, Vec<(usize, usize, usize, usize)>>,
+}
+
+impl AnchorLineIndex {
+    pub fn build(pages: &[quire_layout::Page]) -> Self {
+        let mut by_para: std::collections::BTreeMap<
+            usize,
+            Vec<(usize, usize, usize, usize)>,
+        > = std::collections::BTreeMap::new();
+        let n = pages.len();
+        for page in pages {
+            let pi = page.index.min(n.saturating_sub(1));
+            for (li, line) in page.lines.iter().enumerate() {
+                let line_cp = line.text.chars().count();
+                by_para.entry(line.para_index).or_default().push((
+                    pi,
+                    li,
+                    line.char_offset,
+                    line_cp,
+                ));
+            }
+        }
+        Self { by_para }
+    }
+
+    /// 口徑同 [`find_anchor_line`]（回 (頁序, 行序, 行內 cp)；無行回 None）。
+    pub fn find(&self, para: usize, cp: usize) -> Option<(usize, usize, usize)> {
+        let rows = self.by_para.get(&para)?;
+        for &(pi, li, start, line_cp) in rows {
+            if cp == 0 {
+                return Some((pi, li, 0));
+            }
+            if cp > start && cp <= start + line_cp {
+                return Some((pi, li, cp - start));
+            }
+        }
+        None
+    }
+}
+
+/// [`anchor_mark`] 的內部實身：`idx`＝刀 3 段落行索引（`None`＝走
+/// [`find_anchor_line`] 全掃舊口徑——外部呼叫端與既有考卷零變動）。
+fn anchor_mark_inner(
+    pages: &[quire_layout::Page],
+    idx: Option<&AnchorLineIndex>,
+    info: &[PageInfo],
+    anchor: &Anchor,
+    cp_end: usize,
+    number: &str,
+    style: Option<&MarkStyle>,
+    body_size_pt: f32,
+) -> Option<(usize, AnchorMark)> {
     let body = body_size_pt.max(1.0);
-    let (pi, li, rel_cp) = find_anchor_line(pages, anchor.para, cp_end)?;
+    let (pi, li, rel_cp) = match idx {
+        Some(ix) => ix.find(anchor.para, cp_end)?,
+        None => find_anchor_line(pages, anchor.para, cp_end)?,
+    };
     let page = &pages[pi];
     let line = &page.lines[li];
     let byte = line

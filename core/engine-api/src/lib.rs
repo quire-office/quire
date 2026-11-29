@@ -261,6 +261,12 @@ static R1D_SLOT_REUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 static R1D_NOTE_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// R1-d 刀 3 量測探針：`build_note_entries` 實跑次數。
 static R1D_NOTE_BUILT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// R1-d 刀 3 量測探針：`layout_entry` 尺 memo「命中」次數（同一條目在收斂
+/// 3 輪間以相同三元組重排 ⇒ 純函數復用）。經 [`Engine::note_memo_probe`]
+/// 透出給 bench／考卷記帳命中率。
+static R1D_NOTE_LAYOUT_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// R1-d 刀 3 量測探針：`layout_entry` 實跑（memo 未命中）次數。
+static R1D_NOTE_LAYOUT_BUILT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub struct Engine {
     doc: OoxmlDoc,
@@ -3338,6 +3344,31 @@ impl Engine {
     /// R1-b 探針：把累計計數歸零（增量比對用）。
     pub fn reset_relayout_calls() {
         R1B_RELAYOUT_COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// 刀 3 考卷檢視：正文註腳錨點所在的**段落序**清單（錨點序）。考卷用它
+    /// 挑「不碰任何錨點」的編輯點——在那裡打字／改樣式不推動任何註腳落點，
+    /// 增量態的註腳產物就**必須**走搬運（燈 2 的鑑別力來源）。
+    pub fn debug_note_anchor_paras(&self) -> Vec<usize> {
+        self.note_anchors.iter().map(|a| a.para).collect()
+    }
+
+    /// 刀 3 考卷檢視：第 `para` 段（級聯後有效投影）的碼點數。越界回 0。
+    pub fn debug_para_char_len(&self, para: usize) -> usize {
+        self.eff_paragraphs()
+            .get(para)
+            .map(|p| p.runs.iter().map(|r| r.text.chars().count()).sum())
+            .unwrap_or(0)
+    }
+
+    /// 刀 3 考卷檢視：第一則**Regular** 註腳本體的 id（髒向鎖取目標用）。
+    pub fn debug_first_note_id(&self) -> Option<i64> {
+        self.doc
+            .notes
+            .footnotes
+            .iter()
+            .find(|n| n.kind == quire_ooxml::NoteKind::Regular)
+            .map(|n| n.id)
     }
 
     /// R1-d 派生層增量探針快照：`(槽重排, 槽搬運, 斷行實跑, 斷行搬運,

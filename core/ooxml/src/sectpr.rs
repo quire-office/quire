@@ -308,9 +308,46 @@ pub fn read_sections_endnote_pr(xml: &[u8]) -> Vec<Option<NotePr>> {
     read_sections_note_pr_of(xml, false)
 }
 
+/// R1-d 刀 3：節級 `notePr` **存在性守門**（位元組級次串搜尋，零解析）。
+///
+/// `scan_sections` 是整份 `document.xml` 的 quick-XML 全掃（bug65649 實測
+/// 19ms／呼叫），而 corpus 多數檔根本**沒有**節級 `w:footnotePr`／
+/// `w:endnotePr` 宣告——白掃後逐節回 `None` 等於沒掃。本檢查只找元素名
+/// 字串（`footnotePr`／`endnotePr`，`Pr` 結尾使 `w:footnote`／`w:footnoteRef`
+/// 不誤撞）：
+/// * 回 `false` ⇒ 明文無該名字串 ⇒ 全節必 `None`，而「全 `None` 清單」與
+///   「空清單」在唯一消費路徑（`sect_pr.get(id).copied().flatten()`）
+///   逐位元組同值 ⇒ 守門命中直接回空清單，語意零變化。
+/// * 回 `true` ⇒ 可能有（含偽阳性）⇒ 照舊全掃。偽阳性只多花一次全掃，
+///   不改變任何輸出——保守方向正確。
+fn sections_declare_note_pr(xml: &[u8], footnote: bool) -> bool {
+    let needle: &[u8] = if footnote {
+        b"footnotePr"
+    } else {
+        b"endnotePr"
+    };
+    if needle.len() > xml.len() {
+        return false;
+    }
+    let first = needle[0];
+    let mut i = 0usize;
+    while i + needle.len() <= xml.len() {
+        if xml[i] == first && &xml[i..i + needle.len()] == needle {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// [`read_sections_note_pr`]／[`read_sections_endnote_pr`] 共用：`footnote`
 /// 為 true 取 `w:footnotePr`，否則取 `w:endnotePr`。
 fn read_sections_note_pr_of(xml: &[u8], footnote: bool) -> Vec<Option<NotePr>> {
+    // 刀 3 存在性守門：明文無該元素名 ⇒ 全節 `None`（＝空清單同值），免
+    // 整份 document.xml 的 quick-XML 全掃。見 [`sections_declare_note_pr`]。
+    if !sections_declare_note_pr(xml, footnote) {
+        return Vec::new();
+    }
     let scan = scan_sections(xml);
     let mut out = Vec::new();
     for (_, _, a) in &scan.boundaries {
