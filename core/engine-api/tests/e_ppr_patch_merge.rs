@@ -395,7 +395,12 @@ fn eppr_lamp4_sequential_single_field_calls_accumulate() {
     );
 }
 
-/// 燈 5：零意圖硬閂——全 `None` 補丁存檔 byte-identical、pPr 逐字原樣。
+/// 燈 5：零意圖補丁誠實拒絕與無損硬閂——全 `None` 補丁必須拒絕（不推 Undo、不標髒），
+/// 且存檔 byte-identical、pPr 逐字原樣。
+///
+/// 契約變更緣由（缺陷 2 覆核裁決）：零意圖補丁改為誠實拒絕（對齊 `SetSectionProperties`
+/// 紀律，避免「新外殼 JS × 舊快取 wasm」窗口內被 serde 丟棄未知欄位後偽回 ok）；無損面
+/// （零位元組位移、不材料化空 pPr）由本燈繼續守，拒絕路徑不得產生任何位元組差異。
 #[test]
 fn eppr_lamp5_empty_patch_is_byte_identical() {
     let body = three_para(&rich_ppr());
@@ -405,7 +410,26 @@ fn eppr_lamp5_empty_patch_is_byte_identical() {
     let before = engine.save_docx().expect("存檔失敗");
     let ppr_before = ppr_of_para(&para_xml_containing(&doc_xml(&engine), "這是一份"));
 
-    para_props(&mut engine, 1, ParaPropsPatch::default());
+    let err = engine
+        .apply_mutation(Mutation::SetParagraphStyle {
+            target: SubDocTarget::Body,
+            para_range: 1..=1,
+            patch: ParaPropsPatch::default(),
+        })
+        .expect_err("全 None 補丁（零意圖）必須誠實拒絕，不得偽回 ok");
+    assert!(
+        matches!(err, quire_engine::MutationError::XmlPatchRejected { .. }),
+        "全 None 補丁應回 XmlPatchRejected，實測 = {err:?}"
+    );
+    assert!(!engine.can_undo(), "被拒絕的空補丁不得推進 Undo 棧");
+    let report: serde_json::Value =
+        serde_json::from_str(&engine.save_docx_report_json()).expect("解析存檔報告失敗");
+    assert!(
+        report["touched_parts"]
+            .as_array()
+            .is_some_and(|arr| arr.is_empty()),
+        "被拒絕的空補丁不得設起髒旗標，實測 report = {report}"
+    );
 
     let after = engine.save_docx().expect("存檔失敗");
     let ppr_after = ppr_of_para(&para_xml_containing(&doc_xml(&engine), "這是一份"));
@@ -421,7 +445,11 @@ fn eppr_lamp5_empty_patch_is_byte_identical() {
     );
 }
 
-/// 燈 5b：零 pPr 段落遇到零意圖補丁不得材料化空 `<w:pPr></w:pPr>`。
+/// 燈 5b：零 pPr 段落遇到零意圖補丁必須誠實拒絕（不推 Undo、不標髒），
+/// 且不得材料化空 `<w:pPr></w:pPr>`。
+///
+/// 契約變更緣由（缺陷 2 覆核裁決）：零意圖補丁改為誠實拒絕；無損面（零位元組位移、
+/// 不材料化空 pPr）由本燈繼續守，拒絕路徑不得產生任何位元組差異。
 #[test]
 fn eppr_lamp5b_empty_patch_does_not_materialise_empty_ppr() {
     let bytes = docx_from_body(&three_para(""), false);
@@ -429,7 +457,26 @@ fn eppr_lamp5b_empty_patch_does_not_materialise_empty_ppr() {
     settle(&mut engine);
     let before = engine.save_docx().expect("存檔失敗");
 
-    para_props(&mut engine, 1, ParaPropsPatch::default());
+    let err = engine
+        .apply_mutation(Mutation::SetParagraphStyle {
+            target: SubDocTarget::Body,
+            para_range: 1..=1,
+            patch: ParaPropsPatch::default(),
+        })
+        .expect_err("全 None 補丁（零意圖）必須誠實拒絕，不得偽回 ok");
+    assert!(
+        matches!(err, quire_engine::MutationError::XmlPatchRejected { .. }),
+        "全 None 補丁應回 XmlPatchRejected，實測 = {err:?}"
+    );
+    assert!(!engine.can_undo(), "被拒絕的空補丁不得推進 Undo 棧");
+    let report: serde_json::Value =
+        serde_json::from_str(&engine.save_docx_report_json()).expect("解析存檔報告失敗");
+    assert!(
+        report["touched_parts"]
+            .as_array()
+            .is_some_and(|arr| arr.is_empty()),
+        "被拒絕的空補丁不得設起髒旗標，實測 report = {report}"
+    );
 
     let after = engine.save_docx().expect("存檔失敗");
     let para = para_xml_containing(&doc_xml(&engine), "這是一份");

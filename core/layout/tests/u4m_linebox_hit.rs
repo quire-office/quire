@@ -183,6 +183,8 @@ fn grid_of(t: Terrain, n: usize) -> ParaGrid {
         after_bands: Vec::new(),
         advance_scale: Vec::new(),
         punct_arm: Vec::new(),
+        indent_left_pt: Vec::new(),
+        first_line_indent_pt: Vec::new(),
     }
 }
 

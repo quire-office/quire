@@ -817,6 +817,10 @@ pub struct ParaGrid {
     /// 標點真值臂，見 [`crate::punct_advance`]）。缺位／0＝舊行為逐位元組不變。
     /// 只作用於非 CJK script run 的覆寫碼點（與 `advance_scale` 同臂同守門）。
     pub punct_arm: Vec<u8>,
+    /// 逐段左縮排（pt，`w:pPr/w:ind/@w:left` ÷ 20；缺位＝0.0＝零擾動）。
+    pub indent_left_pt: Vec<f32>,
+    /// 逐段首行縮排（pt；正值＝`w:firstLine`，負值＝`-w:hanging`；缺位＝0.0＝零擾動）。
+    pub first_line_indent_pt: Vec<f32>,
 }
 
 impl ParaGrid {
@@ -856,6 +860,24 @@ impl ParaGrid {
             .get(para)
             .copied()
             .unwrap_or(crate::PUNCT_ARM_NONE)
+    }
+
+    /// 計算段落該行的水平縮排偏移（pt）：
+    /// `left.max(0.0) + (首行 ? first_line_or_neg_hanging : 0.0)`，下界夾緊為 0。
+    /// 正向 `caret_rect`、反向 `caret_at` 與顯示列表發射三端共用此唯一一把尺。
+    pub fn line_indent_pt(&self, para: usize, is_first_line: bool) -> f32 {
+        let left = self
+            .indent_left_pt
+            .get(para)
+            .copied()
+            .unwrap_or(0.0)
+            .max(0.0);
+        let first = if is_first_line {
+            self.first_line_indent_pt.get(para).copied().unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        (left + first).max(0.0)
     }
 }
 
@@ -2997,6 +3019,11 @@ impl LayoutEngine {
         (evs, self.pending.is_none())
     }
 
+    /// 查詢段落該行的水平縮排偏移（pt），供顯示列表發射與正逆游標腿共用同一把尺。
+    pub fn line_indent_pt(&self, para: usize, is_first_line: bool) -> f32 {
+        self.grid.line_indent_pt(para, is_first_line)
+    }
+
     /// caret (段落, 碼點) → 頁面矩形。Web-1 錨點定位：JS 把隱形 contenteditable
     /// 移到此處，IME candidate window 才會跟著游標走；同時疊畫 caret。
     /// 找不到（段落不存在／空段落在不可見頁）回 None，呼叫端退回段落首。
@@ -3050,9 +3077,12 @@ impl LayoutEngine {
                 // y 走行網格帶索引（表格插進網格後 li ≠ 帶；缺欄位退回 li）。
                 let band = page.line_bands.get(li).copied().unwrap_or(li as u32) as f32;
                 let col_x = self.col_x_offset(line.para_index, line.col);
+                let indent_x = self
+                    .grid
+                    .line_indent_pt(line.para_index, line.char_offset == 0);
                 let rect = CaretRect {
                     page: page.index,
-                    x_pt: page.margin_left_pt + col_x + x,
+                    x_pt: page.margin_left_pt + col_x + indent_x + x,
                     y_pt: page.margin_top_pt + band * line_h,
                     height_pt: size,
                 };
@@ -3381,7 +3411,16 @@ impl LayoutEngine {
                     self.grid.size_of(line.para_index, self.params.font_size_pt)
                 };
                 let col_x = self.col_x_offset(line.para_index, line.col);
-                let rel = (x_pt - p.margin_left_pt - col_x).max(0.0);
+                // 縮排反查回塞鎖（比照 U4F_CARET_AT_BUGGY 口徑）：
+                // `W_IND_CARET_AT_BUGGY=1` ⇒ 退回修前未扣縮排狀態（正向腿仍有縮排），
+                // 讓縮排互逆考卷精準拍紅以證明鑑別力。
+                let indent_x = if std::env::var_os("W_IND_CARET_AT_BUGGY").is_some() {
+                    0.0
+                } else {
+                    self.grid
+                        .line_indent_pt(line.para_index, line.char_offset == 0)
+                };
+                let rel = (x_pt - p.margin_left_pt - col_x - indent_x).max(0.0);
                 let cp_in_line = self.caret_cp_in_line_sized(&line.text, rel, size);
                 // 段落內偏移 = 該段在目標行之前所有行的碼點數之和（跨頁續排亦正確：
                 // 行帶著 para_index，線性掃過全部頁面對應段落行）。
