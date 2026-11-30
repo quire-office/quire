@@ -254,6 +254,7 @@ fn is_engine_diagnostic(v: &EvalValue) -> bool {
                 | FormulaError::ParseError(_)
                 | FormulaError::Circular
                 | FormulaError::DepthLimit
+                | FormulaError::ExpansionLimit
         )
     )
 }
@@ -476,10 +477,10 @@ fn explicit_range_bounds_are_not_clamped_to_sheet_extent() {
     );
 }
 
-/// P1-6 快取與深度：600 格相依鏈（> MAX_CELL_DEPTH=512）由頂端求值必須
-/// 明文回 `DepthLimit`，且深度超限錯誤絕不得寫入任何祖先格快取——由下方
-/// 反向求值後，全鏈必須能恢復出正確值。300 格鏈會落在 512 上限內，根本
-/// 走不到 DepthLimit，故本考卷改用 600 格（第二輪必修 5a）。
+/// P1-6 快取與深度：600 格相依鏈（> 總幀預算 512）由頂端求值必須明文回
+/// `DepthLimit`，且深度超限錯誤絕不得寫入任何祖先格快取——由下方反向求值
+/// 後，全鏈必須能恢復出正確值。600 格鏈的實際耗幀遠超 512，必定先撞總幀
+/// 閘門；60 格鏈則在預算內（第四輪修復 2 已把常數統一為 512）。
 #[test]
 fn deep_dependency_chain_does_not_pollute_ancestor_caches() {
     const N: u32 = 600;
@@ -910,15 +911,16 @@ fn total_eval_frames_guard_prevents_stack_overflow() {
     );
 }
 
-/// 第二輪必修 3（P1）：`eval_range_matrix` 的多參數呼叫必須有累計展開上限。
-/// 三個 20 萬格範圍共 60 萬格 > MAX_TOTAL_EXPANDED_CELLS=40 萬，必須回 #NUM!。
+/// 第二輪必修 3（P1）＋第四輪修復 1：`eval_range_matrix` 的多參數呼叫必須有
+/// 累計展開上限。三個 20 萬格範圍共 60 萬格 > MAX_TOTAL_EXPANDED_CELLS=40 萬，
+/// 回不可快取的引擎診斷 `ExpansionLimit`（不是會污染快取的 `#NUM!`）。
 #[test]
 fn range_matrix_expansion_has_cumulative_limit() {
     let mut ev = one_sheet_eval(b"<worksheet><sheetData/></worksheet>", false);
     let v = ev.evaluate_formula_str("Sheet1", "=SUMPRODUCT(A1:A200000,A1:A200000,A1:A200000)");
     assert_eq!(
         v,
-        EvalValue::Error(FormulaError::Num),
+        EvalValue::Error(FormulaError::ExpansionLimit),
         "SUMPRODUCT 多範圍累計展開必須受 MAX_TOTAL_EXPANDED_CELLS 守"
     );
     let v = ev.evaluate_formula_str(
@@ -927,7 +929,7 @@ fn range_matrix_expansion_has_cumulative_limit() {
     );
     assert_eq!(
         v,
-        EvalValue::Error(FormulaError::Num),
+        EvalValue::Error(FormulaError::ExpansionLimit),
         "COUNTIFS 多範圍累計展開必須受 MAX_TOTAL_EXPANDED_CELLS 守"
     );
 }
@@ -1005,6 +1007,143 @@ fn diagnostic_errors_are_not_swallowed_or_cached() {
         ev4.evaluate_cell_ref("Sheet1", "A1"),
         EvalValue::Bool(true),
         "反向算完後 ISNUMBER 祖先格必須恢復 TRUE（不得被假 FALSE 汙染）"
+    );
+}
+
+// ============================================================
+// X3 第四輪（最終收口）必紅探針
+// ============================================================
+
+/// 修復 1（P1）：累計展開預算的作用域是「單一條公式」，不得跨子格邊界外洩。
+/// A1 的大範圍 SUMPRODUCT 用掉 40 萬格額度後，同一條公式再引用 B1 時，
+/// B1 的 10 格 SUMIF 仍必須正常求值；否則 B1 會得到可快取的 #NUM! 並永久汙染。
+#[test]
+fn expanded_budget_is_scoped_per_formula_not_across_cell_boundaries() {
+    let xml = br#"<worksheet><sheetData>
+      <row r="1">
+        <c r="A1"><f>SUMPRODUCT(C1:C200000,D1:D200000)+B1</f></c>
+        <c r="B1"><f>SUMIF(C1:C10,"&gt;0")</f></c>
+        <c r="C1"><v>1</v></c>
+      </row>
+    </sheetData></worksheet>"#;
+    let mut ev = one_sheet_eval(xml, false);
+    assert_eq!(
+        ev.evaluate_cell_ref("Sheet1", "A1"),
+        EvalValue::Number(1.0),
+        "大範圍公式引用小範圍子格時，子格不得被跨格累計預算誤殺"
+    );
+    assert_eq!(
+        ev.evaluate_cell_ref("Sheet1", "B1"),
+        EvalValue::Number(1.0),
+        "子格 B1 的合法 SUMIF 必須得到 1，不得是永久快取的 #NUM!"
+    );
+
+    // 反向順序也必須一致（求值順序無關）。
+    let mut ev2 = one_sheet_eval(xml, false);
+    assert_eq!(
+        ev2.evaluate_cell_ref("Sheet1", "B1"),
+        EvalValue::Number(1.0)
+    );
+    assert_eq!(
+        ev2.evaluate_cell_ref("Sheet1", "A1"),
+        EvalValue::Number(1.0)
+    );
+}
+
+/// 修復 1 配套：一次 `evaluate_sheet` 掃整張表時，A1（大範圍＋引用 B1）
+/// 先於 B1 被求值，B1 仍必須正確，且不得因求值順序漂移。
+#[test]
+fn evaluate_sheet_expanded_budget_is_order_independent() {
+    let xml = br#"<worksheet><sheetData>
+      <row r="1">
+        <c r="A1"><f>SUMPRODUCT(C1:C200000,D1:D200000)+B1</f></c>
+        <c r="B1"><f>SUMIF(C1:C10,"&gt;0")</f></c>
+        <c r="C1"><v>1</v></c>
+      </row>
+    </sheetData></worksheet>"#;
+    let mut ev = one_sheet_eval(xml, false);
+    let sheet = ev.evaluate_sheet("Sheet1").expect("sheet");
+    let a1 = sheet.cells.iter().find(|c| c.reference == "A1").unwrap();
+    let b1 = sheet.cells.iter().find(|c| c.reference == "B1").unwrap();
+    assert_eq!(a1.value, EvalValue::Number(1.0), "全表求值 A1 應為 1");
+    assert_eq!(b1.value, EvalValue::Number(1.0), "全表求值 B1 應為 1");
+}
+
+/// 修復 2（P2）：合法 100 列巢狀 IF 鏈（每跳數幀）必須在總幀預算內算完，
+/// 不得被過低的 `MAX_EVAL_FRAMES` 誤殺成 DepthLimit。
+#[test]
+fn hundred_row_nested_if_chain_stays_within_frame_budget() {
+    const N: u32 = 100;
+    let mut rows = String::from("<worksheet><sheetData>");
+    for r in (1..=N).rev() {
+        rows.push_str(&format!(
+            "<row r=\"{r}\"><c r=\"A{r}\"><v>1</v></c><c r=\"B{r}\"><f>IF(A{r}=\"\",\"\",B{}+C{r}-D{r})</f></c><c r=\"C{r}\"><v>1</v></c></row>",
+            r + 1
+        ));
+    }
+    rows.push_str("</sheetData></worksheet>");
+    let mut ev = one_sheet_eval(rows.as_bytes(), false);
+    assert_eq!(
+        ev.evaluate_cell_ref("Sheet1", "B1"),
+        EvalValue::Number(N as f64),
+        "100 列巢狀 IF 鏈（每跳 4～5 幀）必須算得出來，不得誤回 DepthLimit"
+    );
+}
+
+/// 修復 3（P2）：SUBTOTAL 的直接單格引數若本身是巢狀 SUBTOTAL，也必須排除。
+/// A1=10、A2=SUBTOTAL(9,A1:A1)、A3=SUBTOTAL(9,A1,A2) 應為 10（不是 20）。
+#[test]
+fn subtotal_direct_cell_argument_excludes_nested_subtotal() {
+    let xml = br#"<worksheet><sheetData>
+      <row r="1"><c r="A1"><v>10</v></c></row>
+      <row r="2"><c r="A2"><f>SUBTOTAL(9,A1:A1)</f></c></row>
+      <row r="3"><c r="A3"><f>SUBTOTAL(9,A1,A2)</f></c></row>
+    </sheetData></worksheet>"#;
+    let mut ev = one_sheet_eval(xml, false);
+    assert_eq!(
+        ev.evaluate_cell_ref("Sheet1", "A3"),
+        EvalValue::Number(10.0),
+        "直接單格引數中的巢狀 SUBTOTAL 必須被排除（10，不得重複加總成 20）"
+    );
+}
+
+/// 修復 4（P3）：選定語意為「Circular 一律不落地快取」——環是本次求值路徑
+/// 的狀態，並非可重用的答案；diagnostic_touched 已足以保證順序無關。
+#[test]
+fn circular_errors_are_never_cached() {
+    let xml = br#"<worksheet><sheetData>
+      <row r="1">
+        <c r="A1"><f>B1+1</f></c>
+        <c r="B1"><f>A1+1</f></c>
+      </row>
+    </sheetData></worksheet>"#;
+    let mut ev = one_sheet_eval(xml, false);
+    assert_eq!(
+        ev.evaluate_cell_ref("Sheet1", "A1"),
+        EvalValue::Error(FormulaError::Circular)
+    );
+    assert_eq!(
+        ev.cached_cell_count(),
+        0,
+        "Circular 是求值路徑狀態，不得寫入任何快取"
+    );
+    assert_eq!(
+        ev.evaluate_cell_ref("Sheet1", "B1"),
+        EvalValue::Error(FormulaError::Circular)
+    );
+    assert_eq!(ev.cached_cell_count(), 0, "反向求值後仍不得有環格落地快取");
+
+    // 環解除（以修正後的檔案重建 evaluator）不受舊快取影響。
+    let fixed = br#"<worksheet><sheetData>
+      <row r="1">
+        <c r="A1"><f>B1+1</f></c>
+        <c r="B1"><v>2</v></c>
+      </row>
+    </sheetData></worksheet>"#;
+    let mut ev2 = one_sheet_eval(fixed, false);
+    assert_eq!(
+        ev2.evaluate_cell_ref("Sheet1", "A1"),
+        EvalValue::Number(3.0)
     );
 }
 

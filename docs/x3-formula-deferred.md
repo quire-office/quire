@@ -114,16 +114,18 @@ P1-9 時需一併補考卷（報告 F 區第 6 項列出的 `COUNTIF` 系列必�
    `1..11` 的巢狀 SUBTOTAL 排除本輪已實作。
 4. **隱式交集只實作條列／條欄兩種明確情形**：二維範圍或無交集一律
    `Unsupported("implicit intersection out of range")`，不猜。
-5. **深度預算選值（第二輪更正）**：`MAX_TOKENS=4096`／`MAX_AST_NODES=2048`
-   ／`MAX_PARSE_DEPTH=128`；`MAX_EVAL_DEPTH=512`（單式 AST）／
-   `MAX_CELL_DEPTH=512`（跨格鏈）／`MAX_EVAL_FRAMES=256`（**跨格不歸零**的
-   總幀閘門，第二輪必修 2）。舊帳本寫「MAX_EVAL_FRAMES=1024 防乘積爆棧」
-   是死碼：`cell_depth ≤ 512` 且 `ast_depth` 已先被 512 擋，和永不大於
-   1024；且舊帳本稱「300 格鏈全綠」實為假綠——300 < 512 根本走不到
-   `DepthLimit`。本輪改 600 格鏈考卷並明文斷言首次 `DepthLimit`、反向求值
-   可恢復；`MAX_EVAL_FRAMES=256` 約 0.5MB 棧，兼顧 wasm32 1MB 餘裕。
-   `DepthLimit`／`Circular` 不落地快取；確定性的 `Unsupported`／`ParseError`
-   可快取，但**碰過診斷的祖先格一律不落地**（`diagnostic_touched`）。
+5. **深度預算選值（第四輪收口）**：`MAX_TOKENS=4096`／`MAX_AST_NODES=2048`
+   ／`MAX_PARSE_DEPTH=128`；**`MAX_EVAL_FRAMES=512` 是唯一硬閘門**（跨格不
+   歸零的總幀預算），`MAX_EVAL_DEPTH`／`MAX_CELL_DEPTH` 皆由它推導（同值，
+   數學上永不先觸發，只作對稱防線）。舊版 256 會讓合法 100 列巢狀 IF 鏈
+   （每跳約 4 幀、共約 400 幀）在 65 列就誤殺；512 留 112 幀餘裕。乘積爆棧
+   考卷（150 格 × 400 項）仍會先撞 512 回 `DepthLimit`，不會真的遞迴 6 萬層。
+   棧用量：debug 下 `eval_expr_inner` 約 1.6KB／`eval_cell` 約 1.2KB；一般
+   AST 滿載 512×1.6KB≈0.8MB。原本最佔空間的 `IF` 已移出巨型 `eval_call`
+   （debug 約 28KB 棧框）走獨立輕量路徑，100 列 IF 鏈（約 397 幀）以 1MB
+   執行緒棧實跑可過（debug 約需 0.94MB，release／wasm 更小）。`DepthLimit`／`ExpansionLimit`／`Circular`
+   一律不落地快取；確定性的 `Unsupported`／`ParseError` 可快取，但**碰過
+   診斷的祖先格一律不落地**（`diagnostic_touched`）。
 6. **環格快取策略（第二輪更正）**：舊帳本稱「`Circular` 入快取即可消除
    順序漂移」對 `ISNUMBER`／`COUNT` 環無效——這些路徑會把 `Circular` 吞成
    `FALSE`／`0`，再覆寫環格快取。本輪讓診斷錯誤穿透這些路徑，並以

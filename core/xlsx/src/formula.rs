@@ -7,9 +7,9 @@
 //! 設計鐵律（對齊 quire-xlsx 一貫口徑）：
 //! - **誠實回報**：遇到尚未實作的函式或語法，回傳 `FormulaError::Unsupported(...)`，
 //!   絕不靜默回傳 0 或偽造結果；
-//! - **安全上限**：語法遞迴深度（128）、單式求值深度（512）、跨格鏈（512）與
-//!   跨格不歸零的總幀預算（256）、未有界整欄／整列範圍自動夾緊至工作表實掃外框
-//!   （避免 `SUM(A:A)` 迭代百萬空列導致 OOM/DoS）；
+//! - **安全上限**：語法遞迴深度（128）、跨格不歸零的總幀預算（512，唯一硬閘門；
+//!   單式 AST 與跨格鏈的有效上限皆由它推導）、未有界整欄／整列範圍自動夾緊至
+//!   工作表實掃外框（避免 `SUM(A:A)` 迭代百萬空列導致 OOM/DoS）；
 //! - **記憶化與循環偵測**：每個 `(sheet_idx, row, col)` 求值一次並快取，正在求值棧上
 //!   重入時立即回報 `FormulaError::Circular`。
 
@@ -25,17 +25,28 @@ use crate::XlsxBundle;
 
 /// 語法解析遞迴深度上限（括號／單目嵌套）。
 const MAX_PARSE_DEPTH: usize = 128;
-/// 單次求值呼叫鏈深度上限。
-const MAX_EVAL_DEPTH: usize = 512;
-/// 跨格相依深度上限（每跳一格公式消耗 1 層，非 3 層）。
-const MAX_CELL_DEPTH: usize = 512;
-/// **總呼叫棧預算**：跨格不歸零的單調計數上限。`cell_depth` 與 `ast_depth`
-/// 各自獨立時，惡意檔可用「512 格相依鏈 × 每格 512 層 AST」疊出約 26 萬層
-/// 真實 Rust 棧幀而爆棧；這裡加一條總量閘門。選值 256：每個預算單位實際
-/// 對應 `eval_cell`＋`eval_expr` 等數層棧框（實測約 2KB），256 約 0.5MB，
-/// 對 wasm32 預設 1MB 棧仍留餘裕，也低於 libtest 執行緒的 2MB 棧；合法的
-/// 60 格相依鏈只用到約 120 幀，不誤殺。
-const MAX_EVAL_FRAMES: usize = 256;
+/// **總呼叫棧預算**：跨格不歸零的單調計數上限，也是唯一真正生效的硬閘門。
+/// `cell_depth` 與 `ast_depth` 各自獨立時，惡意檔可用「深相依鏈 × 每格深 AST」
+/// 疊出數十萬層真實 Rust 棧幀而爆棧；這裡用一條總量閘門同時封住乘積爆炸。
+///
+/// 選值 512 的算式：
+/// - 合法 100 列巢狀 IF 鏈每跳約 4 幀（跨格 1＋AST 分支 3），共約 400 幀，
+///   512 留有 112 幀餘裕；本輪 100 列 IF 考卷即據此由紅轉綠。
+/// - 乘積爆棧考卷（150 格 × 400 項）在第 512 幀之前就由本閘門回 `DepthLimit`，
+///   不會真的遞迴到 6 萬層。
+/// - 實際棧用量不等於預算單位：debug 下 `eval_expr_inner` 棧框約 1.6KB、
+///   `eval_cell` 約 1.2KB；單看一般 AST 滿載 512×1.6KB≈0.8MB。原本最佔
+///   空間的 `IF` 已移出巨型 `eval_call`（debug 每層約 28KB），改走獨立
+///   輕量路徑；100 列 IF 鏈（約 397 幀）以 1MB 執行緒棧實跑可通過（debug
+///   約需 0.94MB，release／wasm 棧框更小），故不再有「65 列即誤殺」。
+///   正式 wasm32 以 1MB 預設棧執行 release 建置仍有餘裕；本輪十閘的 wasm
+///   檢查為 `cargo check`，另以 libtest 1MB 棧實跑作為保守代理。
+const MAX_EVAL_FRAMES: usize = 512;
+/// 單次求值呼叫鏈深度有效上限：與總幀同源，數學上永不先於 `MAX_EVAL_FRAMES`
+/// 觸發（保留獨立檢查只為防未來有人改動增量規則時失去防線）。
+const MAX_EVAL_DEPTH: usize = MAX_EVAL_FRAMES;
+/// 跨格相依深度有效上限：同樣由總幀推導，只作第二道對稱檢查。
+const MAX_CELL_DEPTH: usize = MAX_EVAL_FRAMES;
 /// 單一範圍展開上限。
 const MAX_RANGE_CELLS: usize = 200_000;
 /// 單次 `collect_arg_values`／矩陣展開的**累計**展開上限：防
@@ -71,6 +82,10 @@ pub enum FormulaError {
     /// 求值深度／節點預算超限（引擎診斷錯誤，不得寫入快取、不得被
     /// `IFERROR` 吞掉）。與 Excel 執行期的 `#VALUE!` 嚴格分家。
     DepthLimit,
+    /// 單一公式的累計範圍展開預算超限（引擎診斷錯誤，不得寫入快取）。
+    /// 與單一範圍超過 Excel 網格語意的 `#NUM!` 分家：這是引擎資源上限，
+    /// 不是「這個公式算出來就是 #NUM!」，故不得永久汙染快取。
+    ExpansionLimit,
     Unsupported(String),
     ParseError(String),
 }
@@ -83,7 +98,11 @@ impl FormulaError {
     pub fn is_diagnostic(&self) -> bool {
         matches!(
             self,
-            Self::Unsupported(_) | Self::ParseError(_) | Self::Circular | Self::DepthLimit
+            Self::Unsupported(_)
+                | Self::ParseError(_)
+                | Self::Circular
+                | Self::DepthLimit
+                | Self::ExpansionLimit
         )
     }
 
@@ -99,6 +118,7 @@ impl FormulaError {
             Self::Value => "#VALUE!",
             Self::Circular => "#CIRC!",
             Self::DepthLimit => "#DEPTH!",
+            Self::ExpansionLimit => "#LIMIT!",
             Self::Unsupported(_) => "#NAME?",
             Self::ParseError(_) => "#VALUE!",
         }
@@ -115,6 +135,7 @@ impl FormulaError {
             "#REF!" => Self::Ref,
             "#VALUE!" => Self::Value,
             "#CIRC!" => Self::Circular,
+            "#LIMIT!" => Self::ExpansionLimit,
             other => Self::Unsupported(other.to_string()),
         }
     }
@@ -1105,10 +1126,12 @@ pub struct EvaluatedSheet {
     pub cells: Vec<EvaluatedCell>,
 }
 
-/// 求值上下文：分兩條獨立的深度預算（P1-6）。
+/// 求值上下文：兩條深度計數與一條真正生效的總幀預算（P1-6、第四輪修復 2）。
 ///
 /// - `ast_depth`：單一公式內 AST 遞迴深度（每層運算元 +1，跨格時歸零）；
-/// - `cell_depth`：跨格相依跳數（每跳一格 +1，不隨公式內層數膨脹）。
+/// - `cell_depth`：跨格相依跳數（每跳一格 +1，不隨公式內層數膨脹）；
+/// - `total_frames`：跨格不歸零的單調總幀數，上限 `MAX_EVAL_FRAMES`，
+///   是唯一實際綁定的硬閘門；前兩者的上限皆由它推導。
 ///
 /// 舊實作把兩者混計，導致 `A1 = A2 + 1` 這種單跳消耗 3 層、42 格鏈就爆，
 /// 並把 `#VALUE!` 永久寫進祖先格快取。
@@ -1165,9 +1188,11 @@ pub struct WorkbookEvaluator {
     sheet_name_map: HashMap<String, usize>,
     cache: HashMap<(usize, u32, u32), EvalValue>,
     visiting: HashSet<(usize, u32, u32)>,
-    /// 本次頂層求值已展開的矩陣格累計數（第二輪必修 3）：`SUMPRODUCT`／
-    /// `COUNTIFS`／`*IFS` 會多次呼叫 `eval_range_matrix`，單一範圍上限擋不住
-    /// 重複參數的累計展開，這裡逐次累加並受 `MAX_TOTAL_EXPANDED_CELLS` 守。
+    /// **單一公式**已展開的矩陣格累計數（第二輪必修 3、第四輪修復 1）：
+    /// `SUMPRODUCT`／`COUNTIFS`／`*IFS` 會多次呼叫 `eval_range_matrix`，單一
+    /// 範圍上限擋不住重複參數的累計展開，這裡逐次累加並受
+    /// `MAX_TOTAL_EXPANDED_CELLS` 守。`eval_cell` 進入子格公式時會歸零並在
+    /// 離開時還原，故絕不跨格外洩到無關公式。
     expanded_cells: usize,
     /// 本次求值子樹是否遇過任何引擎診斷錯誤（第二輪必修 4）：即使某條函式
     /// 路徑把診斷錯誤吞成 `false`／`0`／`#N/A`，只要碰過就不得把結果寫入快取。
@@ -1392,6 +1417,9 @@ impl WorkbookEvaluator {
     /// 同樣不寫快取，避免掃空欄把 HashMap 吃暴。
     fn eval_cell(&mut self, from: Ctx, sheet_idx: usize, row: u32, col: u32) -> EvalValue {
         let Some(ctx) = from.cell_child(sheet_idx, (row, col)) else {
+            // 幀閘門本身就是診斷錯誤：與快取命中／子樹求值路徑一致，
+            // 標記祖先不得把吞錯後的假值落地。
+            self.diagnostic_touched = true;
             return EvalValue::Error(FormulaError::DepthLimit);
         };
         let key = (sheet_idx, row, col);
@@ -1403,13 +1431,16 @@ impl WorkbookEvaluator {
             return cached.clone();
         }
         if !self.visiting.insert(key) {
-            // 環是結構性事實：連同「本格在環上」一起入快取，任何求值順序
-            // 下都得到同一結果（P1-4：不得隨先算誰而漂移）。
-            self.cache
-                .insert(key, EvalValue::Error(FormulaError::Circular));
+            // 環是本次求值路徑的狀態，不是可重用的答案：一律不落地快取。
+            // 順序無關由 `diagnostic_touched` 阻止吞錯祖先落地、各入口重算保證。
+            self.diagnostic_touched = true;
             return EvalValue::Error(FormulaError::Circular);
         }
 
+        // 累計展開預算的作用域是「單一條公式」：進入本格公式前歸零，離開
+        // 時還原呼叫端額度，避免跨格子公式互相吃掉額度（P1 修復 1）。
+        let outer_expanded = self.expanded_cells;
+        self.expanded_cells = 0;
         // 診斷錯誤追蹤只涵蓋本格子樹：外層旗標先保存，子樹求值完再合併。
         let outer_touched = self.diagnostic_touched;
         self.diagnostic_touched = false;
@@ -1453,16 +1484,24 @@ impl WorkbookEvaluator {
         };
 
         self.visiting.remove(&key);
+        self.expanded_cells = outer_expanded;
+        // 不經 `eval_expr` 就得到診斷值的路徑（陣列／dataTable／解析失敗）
+        // 也要標記本子樹碰過診斷，與 `eval_expr` 的入口追蹤對稱。
+        if val.is_diagnostic() {
+            self.diagnostic_touched = true;
+        }
         let touched = self.diagnostic_touched;
         self.diagnostic_touched = outer_touched || touched;
-        // 診斷錯誤（DepthLimit／Unsupported／ParseError／Circular）在任何
-        // 祖先格都不得落地：它們是「暫時算不下去」而非「算出的答案」。
-        // 只要本格子樹碰過診斷錯誤（即使被 ISNUMBER／COUNT 等吞成假值），
-        // 整格都不寫快取，下層之後算完才能重新得到正確答案（第二輪必修 4）。
+        // 診斷錯誤（DepthLimit／ExpansionLimit／Unsupported／ParseError／
+        // Circular）在任何祖先格都不得落地：它們是「暫時算不下去」而非
+        // 「算出的答案」。只要本格子樹碰過診斷錯誤（即使被 ISNUMBER／COUNT
+        // 等吞成假值），整格都不寫快取，下層之後算完才能重新得到正確答案
+        // （第二輪必修 4）。
         //
         // 例外：本格的最終值若本身就是「確定性」的 Unsupported／ParseError，
         // 快取它是誠實的（同一份活頁簿不會突然支援該語法），可避免 corpus
-        // 反覆重算；DepthLimit／Circular 仍一律不落地（之後可能算得出來）。
+        // 反覆重算。DepthLimit／ExpansionLimit／Circular 仍一律不落地：
+        // 深度與展開是資源狀態、環是本次求值路徑狀態，之後都可能算得出來。
         let cache_own_diagnostic = match &val {
             EvalValue::Error(e) if e.is_diagnostic() => matches!(
                 e,
@@ -1554,6 +1593,13 @@ impl WorkbookEvaluator {
                     return EvalValue::Error(e);
                 }
                 eval_binary(*op, &l, &r)
+            }
+            // `IF` 走獨立輕量路徑：`eval_call` 的巨型 match 每層約 28KB 棧框，
+            // 深層巢狀 IF 鏈會在幀閘門之前先耗盡 libtest／wasm 棧。把最常見的
+            // IF 移出後，100 列鏈 debug 實測約 0.94MB（1MB 棧可過），不再於
+            // 65 列就爆棧或誤回 DepthLimit（第四輪修復 2）。
+            Expr::Call { name, args } if name.eq_ignore_ascii_case("IF") => {
+                self.eval_if(args, ctx.ast())
             }
             Expr::Call { name, args } => self.eval_call(name, args, ctx.ast()),
         }
@@ -1649,13 +1695,15 @@ impl WorkbookEvaluator {
                 let rows = u64::from(b.r2) - u64::from(b.r1) + 1;
                 let cols = u64::from(b.c2) - u64::from(b.c1) + 1;
                 let cells = rows.saturating_mul(cols);
-                // 單範圍上限＋本次頂層求值的累計上限（第二輪必修 3）：
+                // 單範圍上限＋單一公式的累計上限（第二輪必修 3、第四輪修復 1）：
                 // SUMPRODUCT／COUNTIFS／*IFS 會多次呼叫本函式，若只守單一
-                // 範圍，重複 20 萬格引數仍可繞過。
-                if cells > MAX_RANGE_CELLS as u64
-                    || self.expanded_cells as u64 + cells > MAX_TOTAL_EXPANDED_CELLS as u64
-                {
+                // 範圍，重複 20 萬格引數仍可繞過。單一範圍過大仍是 Excel
+                // 語意的 #NUM!；**累計**超限則是引擎資源診斷錯誤，不得落地。
+                if cells > MAX_RANGE_CELLS as u64 {
                     return Err(FormulaError::Num);
+                }
+                if self.expanded_cells as u64 + cells > MAX_TOTAL_EXPANDED_CELLS as u64 {
+                    return Err(FormulaError::ExpansionLimit);
                 }
                 self.expanded_cells = self.expanded_cells.saturating_add(cells as usize);
                 let rows = rows as usize;
@@ -1711,10 +1759,44 @@ impl WorkbookEvaluator {
                         out.push(self.eval_cell(ctx, b.sheet_idx, r, c));
                     }
                 }
+                // 直接單格引數（含跨表）若本身是巢狀 SUBTOTAL，也要排除，
+                // 與範圍分支的 `cell_is_subtotal` 語意一致。
+                Expr::Cell(cr) => {
+                    let target_sheet = match &cr.sheet {
+                        Some(name) => self.resolve_sheet_idx(name),
+                        None => Some(sheet_idx),
+                    };
+                    let nested_subtotal = target_sheet
+                        .and_then(|idx| self.sheets.get(idx))
+                        .and_then(|sheet| sheet.cells.get(&(cr.row, cr.col)))
+                        .is_some_and(cell_is_subtotal);
+                    if !nested_subtotal {
+                        out.push(self.eval_expr(arg, ctx.ast()));
+                    }
+                }
                 other => out.push(self.eval_expr(other, ctx.ast())),
             }
         }
         Ok(out)
+    }
+
+    /// `IF` 的輕量求值路徑（語意與原 `eval_call` 的 IF 分支完全相同），
+    /// 獨立成小函式以避免深層巢狀 IF 每層背負 `eval_call` 的巨型棧框。
+    fn eval_if(&mut self, args: &[Expr], ctx: Ctx) -> EvalValue {
+        if args.len() < 2 || args.len() > 3 {
+            return EvalValue::Error(FormulaError::Value);
+        }
+        match self.eval_expr(&args[0], ctx).to_bool() {
+            Ok(true) => self.eval_expr(&args[1], ctx),
+            Ok(false) => {
+                if args.len() == 3 {
+                    self.eval_expr(&args[2], ctx)
+                } else {
+                    EvalValue::Bool(false)
+                }
+            }
+            Err(e) => EvalValue::Error(e),
+        }
     }
 
     fn eval_call(&mut self, name: &str, args: &[Expr], ctx: Ctx) -> EvalValue {
@@ -1732,22 +1814,6 @@ impl WorkbookEvaluator {
                 }
                 match self.eval_expr(&args[0], ctx).to_bool() {
                     Ok(b) => EvalValue::Bool(!b),
-                    Err(e) => EvalValue::Error(e),
-                }
-            }
-            "IF" => {
-                if args.len() < 2 || args.len() > 3 {
-                    return EvalValue::Error(FormulaError::Value);
-                }
-                match self.eval_expr(&args[0], ctx).to_bool() {
-                    Ok(true) => self.eval_expr(&args[1], ctx),
-                    Ok(false) => {
-                        if args.len() == 3 {
-                            self.eval_expr(&args[2], ctx)
-                        } else {
-                            EvalValue::Bool(false)
-                        }
-                    }
                     Err(e) => EvalValue::Error(e),
                 }
             }
