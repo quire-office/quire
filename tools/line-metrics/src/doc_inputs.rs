@@ -767,6 +767,10 @@ pub fn from_docx_bytes(bytes: &[u8]) -> Result<DocInputs, OoxmlError> {
         after_bands: grid_after_v,
         advance_scale: grid_adv_v,
         punct_arm: grid_punct_v,
+        // 縮排尺（本卡新增欄位）：本工具量的是斷行／分頁幾何，不建模段落縮排，
+        // 一律缺位＝0.0＝零擾動（與 `ParaGrid` 缺位語意同，非另造第二把尺）。
+        indent_left_pt: Vec::new(),
+        first_line_indent_pt: Vec::new(),
     };
     Ok(DocInputs {
         texts,

@@ -182,6 +182,22 @@ pub struct ParaPropsPatch {
     /// 對齊（`w:jc/@w:val`：left/center/right/both）。
     #[serde(default)]
     pub alignment: Option<String>,
+    /// 段落左縮排（pt，`w:ind/@w:left`，1pt = 20 twips；`>= 0`）。
+    #[serde(default)]
+    pub indent_left_pt: Option<f32>,
+    /// 段落右縮排（pt，`w:ind/@w:right`，1pt = 20 twips；`>= 0`）。
+    #[serde(default)]
+    pub indent_right_pt: Option<f32>,
+    /// 段落首行縮排（pt；`>= 0` 寫 `w:firstLine`，`< 0` 寫 `w:hanging`）。
+    #[serde(default)]
+    pub first_line_indent_pt: Option<f32>,
+}
+
+impl ParaPropsPatch {
+    /// 判斷所有欄位是否皆為 `None`（空補丁＝零變更意圖）。
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
 }
 
 /// 樣式型別（`w:style/@w:type`，ECMA-376 §17.7.2.4）。
@@ -669,6 +685,12 @@ pub struct SectionPropsPatch {
     /// 頁尾距（pt；`w:pgMar/@w:footer`）。
     #[serde(default)]
     pub margin_footer_pt: Option<f32>,
+    /// 紙張寬度（pt；`w:pgSz/@w:w`，1pt = 20 twips；須 > 0）。
+    #[serde(default)]
+    pub page_width_pt: Option<f32>,
+    /// 紙張高度（pt；`w:pgSz/@w:h`，1pt = 20 twips；須 > 0）。
+    #[serde(default)]
+    pub page_height_pt: Option<f32>,
     /// 紙張方向。
     #[serde(default)]
     pub orientation: Option<PageOrientation>,
@@ -687,6 +709,8 @@ impl SectionPropsPatch {
             && self.margin_right_pt.is_none()
             && self.margin_header_pt.is_none()
             && self.margin_footer_pt.is_none()
+            && self.page_width_pt.is_none()
+            && self.page_height_pt.is_none()
             && self.orientation.is_none()
             && self.section_type.is_none()
     }
@@ -2531,6 +2555,98 @@ fn highlight_named_color(rgb: u32) -> Option<&'static str> {
     })
 }
 
+/// 外部縮排補丁覆核考卷回塞鎖：`W_IND_BUGGY=1` 時退回修前舊態，供鏡像臂驗證考卷鑑別力。
+fn w_ind_buggy() -> bool {
+    std::env::var("W_IND_BUGGY").is_ok_and(|v| v == "1")
+}
+
+/// 舊版四屬性抽取值（僅供 `W_IND_BUGGY=1` 回塞臂重現修前缺陷，不支援單引號）。
+fn attr_u32_in_tag(tag: &str, attr_name: &str) -> Option<u32> {
+    let pat = format!(r#"{attr_name}=""#);
+    let idx = tag.find(&pat)?;
+    let rest = &tag[idx + pat.len()..];
+    let end = rest.find('"')?;
+    rest[..end].trim().parse::<u32>().ok()
+}
+
+/// 解析 XML 開標籤的完整屬性清單，依原文出現順序回傳 `(屬性全名, 原引號字元, 原屬性值)`。
+/// 同時支援雙引號（`="..."`）與單引號（`='...'`），供無損合併未知屬性（如 `w:firstLineChars`、
+/// `w:start`、`w:end`）時原樣保留未觸碰欄位。
+fn parse_open_tag_attrs(el: &str) -> Vec<(String, char, String)> {
+    let Some(open) = token_open_tag(el) else {
+        return Vec::new();
+    };
+    let inner = open
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+        .unwrap_or("")
+        .trim_end()
+        .strip_suffix('/')
+        .unwrap_or_else(|| {
+            open.strip_prefix('<')
+                .and_then(|s| s.strip_suffix('>'))
+                .unwrap_or("")
+                .trim_end()
+        });
+    // 跳過開頭的標籤名稱，只留屬性區段。
+    let Some(ws_idx) = inner.find(is_xml_space) else {
+        return Vec::new();
+    };
+    let mut rest = &inner[ws_idx..];
+    let mut attrs = Vec::new();
+    loop {
+        rest = rest.trim_start_matches(is_xml_space);
+        if rest.is_empty() {
+            break;
+        }
+        let name_end = rest
+            .find(|c: char| is_xml_space(c) || c == '=' || c == '/' || c == '>')
+            .unwrap_or(rest.len());
+        if name_end == 0 {
+            break;
+        }
+        let name = &rest[..name_end];
+        rest = rest[name_end..].trim_start_matches(is_xml_space);
+        let Some(after_eq) = rest.strip_prefix('=') else {
+            break;
+        };
+        rest = after_eq.trim_start_matches(is_xml_space);
+        let mut chars = rest.chars();
+        let Some(quote) = chars.next().filter(|&c| c == '"' || c == '\'') else {
+            break;
+        };
+        let val_src = chars.as_str();
+        let Some(end_q) = val_src.find(quote) else {
+            break;
+        };
+        attrs.push((name.to_string(), quote, val_src[..end_q].to_string()));
+        rest = &val_src[end_q + quote.len_utf8()..];
+    }
+    attrs
+}
+
+/// 就地覆寫同名屬性（保留既有順序並去除潛在重複鍵），找不到時附加於尾端。
+fn upsert_xml_attr(attrs: &mut Vec<(String, char, String)>, name: &str, value: String) {
+    let mut updated = false;
+    attrs.retain_mut(|(k, q, v)| {
+        if k == name {
+            if !updated {
+                *q = '"';
+                *v = value.clone();
+                updated = true;
+                true
+            } else {
+                false
+            }
+        } else {
+            true
+        }
+    });
+    if !updated {
+        attrs.push((name.to_string(), '"', value));
+    }
+}
+
 /// 段落補丁的既有宣告族剔除表：`Some` 欄位對應的頂層同族宣告，交由併入器在
 /// **頂層**粒度剔除（巢裝 `w:pPrChange` 快照內的同族不被波及）。
 fn ppr_drop_families(patch: &ParaPropsPatch) -> Vec<&'static str> {
@@ -2546,6 +2662,12 @@ fn ppr_drop_families(patch: &ParaPropsPatch) -> Vec<&'static str> {
     }
     if patch.alignment.is_some() {
         drop.push("w:jc");
+    }
+    if patch.indent_left_pt.is_some()
+        || patch.indent_right_pt.is_some()
+        || patch.first_line_indent_pt.is_some()
+    {
+        drop.push("w:ind");
     }
     drop
 }
@@ -2589,6 +2711,106 @@ fn patch_ppr(ppr: &str, patch: &ParaPropsPatch) -> String {
     }
     if let Some(jc) = &patch.alignment {
         add.push_str(&format!(r#"<w:jc w:val="{}"/>"#, xml_escape(jc)));
+    }
+    if patch.indent_left_pt.is_some()
+        || patch.indent_right_pt.is_some()
+        || patch.first_line_indent_pt.is_some()
+    {
+        let existing_ind = top_level_element(&inner, "w:ind");
+        if w_ind_buggy() {
+            // 回塞態（`W_IND_BUGGY=1`）：退回修前四屬性重組舊路徑（遺失未建模屬性），
+            // 供考卷 `w_ind_lossless_guard` 鏡像臂驗證鑑別力。
+            let mut left_tw = existing_ind
+                .as_deref()
+                .and_then(|el| attr_u32_in_tag(el, "w:left"));
+            let mut right_tw = existing_ind
+                .as_deref()
+                .and_then(|el| attr_u32_in_tag(el, "w:right"));
+            let mut first_tw = existing_ind
+                .as_deref()
+                .and_then(|el| attr_u32_in_tag(el, "w:firstLine"));
+            let mut hang_tw = existing_ind
+                .as_deref()
+                .and_then(|el| attr_u32_in_tag(el, "w:hanging"));
+            if let Some(pt) = patch.indent_left_pt {
+                if pt.is_finite() {
+                    left_tw = Some((pt.clamp(0.0, 1440.0) * 20.0).round() as u32);
+                }
+            }
+            if let Some(pt) = patch.indent_right_pt {
+                if pt.is_finite() {
+                    right_tw = Some((pt.clamp(0.0, 1440.0) * 20.0).round() as u32);
+                }
+            }
+            if let Some(pt) = patch.first_line_indent_pt {
+                if pt.is_finite() {
+                    let clamped = pt.clamp(-1440.0, 1440.0);
+                    if clamped >= 0.0 {
+                        first_tw = Some((clamped * 20.0).round() as u32);
+                        hang_tw = None;
+                    } else {
+                        hang_tw = Some(((-clamped) * 20.0).round() as u32);
+                        first_tw = None;
+                    }
+                }
+            }
+            let mut ind_attrs = String::new();
+            if let Some(v) = left_tw {
+                ind_attrs.push_str(&format!(r#" w:left="{v}""#));
+            }
+            if let Some(v) = right_tw {
+                ind_attrs.push_str(&format!(r#" w:right="{v}""#));
+            }
+            if let Some(v) = first_tw {
+                ind_attrs.push_str(&format!(r#" w:firstLine="{v}""#));
+            }
+            if let Some(v) = hang_tw {
+                ind_attrs.push_str(&format!(r#" w:hanging="{v}""#));
+            }
+            if !ind_attrs.is_empty() {
+                add.push_str(&format!("<w:ind{ind_attrs}/>"));
+            }
+        } else {
+            // 無損合併：先解析既有 `<w:ind>` 的全部屬性（含未建模屬性與單引號屬性值），
+            // 僅就地覆寫本次補丁明確指定的受管欄位，並依穩定順序輸出。
+            let mut attrs = existing_ind
+                .as_deref()
+                .map(parse_open_tag_attrs)
+                .unwrap_or_default();
+            if let Some(pt) = patch.indent_left_pt {
+                if pt.is_finite() {
+                    let tw = (pt.clamp(0.0, 1440.0) * 20.0).round() as u32;
+                    upsert_xml_attr(&mut attrs, "w:left", tw.to_string());
+                }
+            }
+            if let Some(pt) = patch.indent_right_pt {
+                if pt.is_finite() {
+                    let tw = (pt.clamp(0.0, 1440.0) * 20.0).round() as u32;
+                    upsert_xml_attr(&mut attrs, "w:right", tw.to_string());
+                }
+            }
+            if let Some(pt) = patch.first_line_indent_pt {
+                if pt.is_finite() {
+                    let clamped = pt.clamp(-1440.0, 1440.0);
+                    if clamped >= 0.0 {
+                        let tw = (clamped * 20.0).round() as u32;
+                        upsert_xml_attr(&mut attrs, "w:firstLine", tw.to_string());
+                        attrs.retain(|(k, _, _)| k != "w:hanging");
+                    } else {
+                        let tw = ((-clamped) * 20.0).round() as u32;
+                        upsert_xml_attr(&mut attrs, "w:hanging", tw.to_string());
+                        attrs.retain(|(k, _, _)| k != "w:firstLine");
+                    }
+                }
+            }
+            if !attrs.is_empty() {
+                let mut ind_attrs = String::new();
+                for (k, q, v) in attrs {
+                    ind_attrs.push_str(&format!(" {k}={q}{v}{q}"));
+                }
+                add.push_str(&format!("<w:ind{ind_attrs}/>"));
+            }
+        }
     }
 
     // 開標籤沿用原文明（帶廠商擴充屬性的 `<w:pPr pt14:Unid="…">` 語料實測
@@ -3574,6 +3796,15 @@ impl Engine {
                 para_range,
                 patch,
             } => {
+                // 空補丁誠實拒絕（對齊 `SetSectionProperties` 紀律）：全 `None` 補丁
+                // 可能是「新外殼 JS × 舊快取 wasm」窗口內被 serde 丟棄未知欄位所致，
+                // 不得偽回 Ok、不得推進 Undo 棧、不得標髒檔案。
+                // `W_IND_BUGGY=1` 回塞態跳過本閘，退回修前偽成功行為供鏡像臂鑑別。
+                if patch.is_empty() && !w_ind_buggy() {
+                    return Err(MutationError::XmlPatchRejected {
+                        detail: "SetParagraphStyle patch 全空，拒絕 no-op".to_string(),
+                    });
+                }
                 if *target != SubDocTarget::Body {
                     return Err(MutationError::SubDocNotFound {
                         target: target.clone(),
@@ -4283,5 +4514,62 @@ impl Engine {
             caret_after,
             reversibility,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 單引號屬性值（如 `w:left='120'`）必須經由同一條無損屬性路徑解析與覆寫，
+    /// 不得遺失未動屬性、不得重複產生同名屬性、不得二次破損。
+    #[test]
+    fn patch_ppr_preserves_single_quoted_and_unknown_ind_attrs() {
+        let ppr = r#"<w:pPr><w:ind w:left='120' w:firstLineChars='200' w:start="720"/></w:pPr>"#;
+        let out_right = patch_ppr(
+            ppr,
+            &ParaPropsPatch {
+                indent_right_pt: Some(24.0),
+                ..Default::default()
+            },
+        );
+        assert!(
+            out_right.contains("w:left='120'"),
+            "未動之單引號 w:left 應原樣保留：{out_right}"
+        );
+        assert!(
+            out_right.contains("w:firstLineChars='200'"),
+            "未動之單引號 w:firstLineChars 應原樣保留：{out_right}"
+        );
+        assert!(
+            out_right.contains(r#"w:start="720""#),
+            "未動之 w:start 應原樣保留：{out_right}"
+        );
+        assert!(
+            out_right.contains(r#"w:right="480""#),
+            "新增之 w:right 應寫入：{out_right}"
+        );
+
+        // 覆寫原本為單引號的 w:left：必須就地替換，不得殘留重複屬性。
+        let out_left = patch_ppr(
+            ppr,
+            &ParaPropsPatch {
+                indent_left_pt: Some(36.0),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            out_left.matches("w:left=").count(),
+            1,
+            "覆寫單引號屬性不得產生重複 w:left：{out_left}"
+        );
+        assert!(
+            out_left.contains(r#"w:left="720""#),
+            "覆寫後 w:left 應為 720：{out_left}"
+        );
+        assert!(
+            out_left.contains("w:firstLineChars='200'"),
+            "覆寫 w:left 時 w:firstLineChars 應保留：{out_left}"
+        );
     }
 }

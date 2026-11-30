@@ -493,6 +493,50 @@ impl Engine {
             (doc[s..e].to_string(), Some((s, e)))
         };
 
+        // 紙張絕對尺寸（w:pgSz/@w:w、w:pgSz/@w:h，單位 twip＝pt×20）。
+        if patch.page_width_pt.is_some() || patch.page_height_pt.is_some() {
+            if let Some(w_pt) = patch.page_width_pt {
+                if !w_pt.is_finite() || w_pt <= 0.0 {
+                    return Err(rejected(format!("紙張寬度必須為正數（實得 {w_pt}）")));
+                }
+                set_element_attr(
+                    &mut seg,
+                    "w:pgSz",
+                    "w:w",
+                    Some(&pt_to_twip(w_pt).to_string()),
+                )?;
+            }
+            if let Some(h_pt) = patch.page_height_pt {
+                if !h_pt.is_finite() || h_pt <= 0.0 {
+                    return Err(rejected(format!("紙張高度必須為正數（實得 {h_pt}）")));
+                }
+                set_element_attr(
+                    &mut seg,
+                    "w:pgSz",
+                    "w:h",
+                    Some(&pt_to_twip(h_pt).to_string()),
+                )?;
+            }
+            if patch.orientation.is_none() {
+                let final_w = element_attr(&seg, "w:pgSz", "w:w")
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .unwrap_or(11906.0);
+                let final_h = element_attr(&seg, "w:pgSz", "w:h")
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .unwrap_or(16838.0);
+                set_element_attr(
+                    &mut seg,
+                    "w:pgSz",
+                    "w:orient",
+                    if final_w > final_h {
+                        Some("landscape")
+                    } else {
+                        None
+                    },
+                )?;
+            }
+        }
+
         // 橫向：pgSz 的 w/h 是絕對尺寸，換向＝長短邊互換＋orient 標記。
         if let Some(orient) = patch.orientation {
             let cur_w = element_attr(&seg, "w:pgSz", "w:w")
@@ -609,6 +653,20 @@ impl Engine {
         if page_w - left - right <= 0.0 {
             return Err(rejected(format!(
                 "邊距把版心吃掉（寬 {page_w}−{left}−{right} twip <= 0），拒絕寫入"
+            )));
+        }
+        let page_h = element_attr(&seg, "w:pgSz", "w:h")
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(16838.0);
+        let top = element_attr(&seg, "w:pgMar", "w:top")
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let bottom = element_attr(&seg, "w:pgMar", "w:bottom")
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        if page_h - top - bottom <= 0.0 {
+            return Err(rejected(format!(
+                "上下邊距把版心高度吃掉（高 {page_h}−{top}−{bottom} twip <= 0），拒絕寫入"
             )));
         }
 

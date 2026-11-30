@@ -286,6 +286,15 @@ pub struct Paragraph {
     /// 段落直接對齊宣告（`w:pPr/w:jc/@w:val`；本卡解析保留，發射不消費）。
     #[serde(default)]
     pub jc: Option<Align>,
+    /// 段落直接左縮排（pt，`w:pPr/w:ind/@w:left` ÷ 20；未宣告＝None）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indent_left_pt: Option<f32>,
+    /// 段落直接右縮排（pt，`w:pPr/w:ind/@w:right` ÷ 20；未宣告＝None）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indent_right_pt: Option<f32>,
+    /// 段落直接首行縮排（pt；正值＝`w:firstLine` ÷ 20，負值＝`-w:hanging` ÷ 20；未宣告＝None）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_line_indent_pt: Option<f32>,
     /// 顯式分頁開關（`w:pPr/w:pageBreakBefore`；t_5dfc8ac7）。段級語義＝本段
     /// 從新頁開始。**w:br type="page" 不寫此欄**——段內 br 一律走 `page_breaks`
     /// 碼點偏移（粗細兩條路涇渭分明，合併裁決：br 由 br-page 卡細分語義為準，
@@ -1003,6 +1012,11 @@ fn parse_document_xml_with_fonts(
                             p.jc = styles::align_of(attr_val(&e, "val").as_deref());
                         }
                     }
+                    b"ind" if ppr_depth == 1 && ppr_rpr_depth == 0 => {
+                        if let Some((_, p, _)) = stack.last_mut() {
+                            apply_para_ind_tag(&e, p);
+                        }
+                    }
                     b"framePr" if ppr_depth == 1 && ppr_rpr_depth == 0 => {
                         if let Some((_, p, _)) = stack.last_mut() {
                             if p.jc.is_none() {
@@ -1255,6 +1269,10 @@ fn parse_document_xml_with_fonts(
                 } else if name == b"jc" && ppr_depth == 1 && ppr_rpr_depth == 0 {
                     if let Some((_, p, _)) = stack.last_mut() {
                         p.jc = styles::align_of(attr_val(&e, "val").as_deref());
+                    }
+                } else if name == b"ind" && ppr_depth == 1 && ppr_rpr_depth == 0 {
+                    if let Some((_, p, _)) = stack.last_mut() {
+                        apply_para_ind_tag(&e, p);
                     }
                 } else if name == b"framePr" && ppr_depth == 1 && ppr_rpr_depth == 0 {
                     if let Some((_, p, _)) = stack.last_mut() {
@@ -1665,6 +1683,32 @@ fn attr_val(e: &quick_xml::events::BytesStart, key: &str) -> Option<String> {
             None
         }
     })
+}
+
+/// 解析段落 `<w:pPr>/<w:ind>`（Start 與 Empty 兩臂共用）。
+///
+/// 依 ECMA-376 §17.3.1.12 規定：`w:hanging` 與 `w:firstLine` 同時存在時由 `w:hanging` 優先，
+/// `w:firstLine` 應被忽略（常見於清單將繼承的首行縮排歸零改採懸掛縮排）。
+/// 回塞鎖 `W_IND_BUGGY=1` 退回修前順序（`firstLine` 優先），供考卷鏡像臂驗證鑑別力。
+fn apply_para_ind_tag(e: &quick_xml::events::BytesStart<'_>, p: &mut Paragraph) {
+    if let Some(l) = styles::twips_to_pt(attr_val(e, "left").as_deref()) {
+        p.indent_left_pt = Some(l.max(0.0));
+    }
+    if let Some(r) = styles::twips_to_pt(attr_val(e, "right").as_deref()) {
+        p.indent_right_pt = Some(r.max(0.0));
+    }
+    if std::env::var("W_IND_BUGGY").is_ok_and(|v| v == "1") {
+        if let Some(fl) = styles::twips_to_pt(attr_val(e, "firstLine").as_deref()) {
+            p.first_line_indent_pt = Some(fl.max(0.0));
+        } else if let Some(hg) = styles::twips_to_pt(attr_val(e, "hanging").as_deref()) {
+            p.first_line_indent_pt = Some(-hg.max(0.0));
+        }
+    } else if let Some(hg) = styles::twips_to_pt(attr_val(e, "hanging").as_deref()) {
+        let v = hg.max(0.0);
+        p.first_line_indent_pt = Some(if v == 0.0 { 0.0 } else { -v });
+    } else if let Some(fl) = styles::twips_to_pt(attr_val(e, "firstLine").as_deref()) {
+        p.first_line_indent_pt = Some(fl.max(0.0));
+    }
 }
 
 /// 處理 `w:br` 標籤（Start 與 Empty 共通）：

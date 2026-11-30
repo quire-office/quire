@@ -1266,7 +1266,15 @@ impl Engine {
                 p.page_breaks.iter().map(|o| o + shift).collect()
             })
             .collect();
-        // 樣式級聯網格（t_5dfc8ac7）：逐段字級/行帶＋pageBreakBefore 旗標。
+        // 樣式級聯網格（t_5dfc8ac7）：逐段字級/行帶＋pageBreakBefore 旗標＋水平縮排。
+        let grid_indent_left_v: Vec<f32> = eff_refs
+            .iter()
+            .map(|p| p.indent_left_pt.unwrap_or(0.0).max(0.0))
+            .collect();
+        let grid_first_line_v: Vec<f32> = eff_refs
+            .iter()
+            .map(|p| p.first_line_indent_pt.unwrap_or(0.0))
+            .collect();
         let grid = ParaGrid {
             size_pt: grid_size_v,
             bands: grid_bands_v,
@@ -1275,6 +1283,8 @@ impl Engine {
             after_bands: grid_after_v,
             advance_scale: grid_adv_v,
             punct_arm: grid_punct_v,
+            indent_left_pt: grid_indent_left_v,
+            first_line_indent_pt: grid_first_line_v,
         };
         prof.mark("grid+tablemap");
         // R1-d 刀 2：斷行快取跨 derive 存活——重建態且打包/斷行寬軸與 sections
@@ -3537,6 +3547,7 @@ impl Engine {
                 Some(cl) if (l.col as usize) < cl.n => p.margin_left_pt + cl.col_x[l.col as usize],
                 _ => p.margin_left_pt,
             };
+            let base_x = base_x + self.layout.line_indent_pt(l.para_index, l.char_offset == 0);
             emit_line_run_items(&mut items, base_x, y, size, l, para);
         }
         // 頁底註腳層（F2b-2）：分隔線（Rule）＋條目文字＋正文錨點記號。
