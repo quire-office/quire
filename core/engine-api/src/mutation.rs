@@ -182,6 +182,15 @@ pub struct ParaPropsPatch {
     /// 對齊（`w:jc/@w:val`：left/center/right/both）。
     #[serde(default)]
     pub alignment: Option<String>,
+    /// 段落左縮排（pt，`w:ind/@w:left`，1pt = 20 twips；`>= 0`）。
+    #[serde(default)]
+    pub indent_left_pt: Option<f32>,
+    /// 段落右縮排（pt，`w:ind/@w:right`，1pt = 20 twips；`>= 0`）。
+    #[serde(default)]
+    pub indent_right_pt: Option<f32>,
+    /// 段落首行縮排（pt；`>= 0` 寫 `w:firstLine`，`< 0` 寫 `w:hanging`）。
+    #[serde(default)]
+    pub first_line_indent_pt: Option<f32>,
 }
 
 /// 樣式型別（`w:style/@w:type`，ECMA-376 §17.7.2.4）。
@@ -669,6 +678,12 @@ pub struct SectionPropsPatch {
     /// 頁尾距（pt；`w:pgMar/@w:footer`）。
     #[serde(default)]
     pub margin_footer_pt: Option<f32>,
+    /// 紙張寬度（pt；`w:pgSz/@w:w`，1pt = 20 twips；須 > 0）。
+    #[serde(default)]
+    pub page_width_pt: Option<f32>,
+    /// 紙張高度（pt；`w:pgSz/@w:h`，1pt = 20 twips；須 > 0）。
+    #[serde(default)]
+    pub page_height_pt: Option<f32>,
     /// 紙張方向。
     #[serde(default)]
     pub orientation: Option<PageOrientation>,
@@ -687,6 +702,8 @@ impl SectionPropsPatch {
             && self.margin_right_pt.is_none()
             && self.margin_header_pt.is_none()
             && self.margin_footer_pt.is_none()
+            && self.page_width_pt.is_none()
+            && self.page_height_pt.is_none()
             && self.orientation.is_none()
             && self.section_type.is_none()
     }
@@ -2533,6 +2550,14 @@ fn highlight_named_color(rgb: u32) -> Option<&'static str> {
 
 /// 段落補丁的既有宣告族剔除表：`Some` 欄位對應的頂層同族宣告，交由併入器在
 /// **頂層**粒度剔除（巢裝 `w:pPrChange` 快照內的同族不被波及）。
+fn attr_u32_in_tag(tag: &str, attr_name: &str) -> Option<u32> {
+    let pat = format!(r#"{attr_name}=""#);
+    let idx = tag.find(&pat)?;
+    let rest = &tag[idx + pat.len()..];
+    let end = rest.find('"')?;
+    rest[..end].trim().parse::<u32>().ok()
+}
+
 fn ppr_drop_families(patch: &ParaPropsPatch) -> Vec<&'static str> {
     let mut drop = Vec::new();
     if patch.style_id.is_some() {
@@ -2546,6 +2571,12 @@ fn ppr_drop_families(patch: &ParaPropsPatch) -> Vec<&'static str> {
     }
     if patch.alignment.is_some() {
         drop.push("w:jc");
+    }
+    if patch.indent_left_pt.is_some()
+        || patch.indent_right_pt.is_some()
+        || patch.first_line_indent_pt.is_some()
+    {
+        drop.push("w:ind");
     }
     drop
 }
@@ -2589,6 +2620,62 @@ fn patch_ppr(ppr: &str, patch: &ParaPropsPatch) -> String {
     }
     if let Some(jc) = &patch.alignment {
         add.push_str(&format!(r#"<w:jc w:val="{}"/>"#, xml_escape(jc)));
+    }
+    if patch.indent_left_pt.is_some()
+        || patch.indent_right_pt.is_some()
+        || patch.first_line_indent_pt.is_some()
+    {
+        let existing_ind = top_level_element(&inner, "w:ind");
+        let mut left_tw = existing_ind
+            .as_deref()
+            .and_then(|el| attr_u32_in_tag(el, "w:left"));
+        let mut right_tw = existing_ind
+            .as_deref()
+            .and_then(|el| attr_u32_in_tag(el, "w:right"));
+        let mut first_tw = existing_ind
+            .as_deref()
+            .and_then(|el| attr_u32_in_tag(el, "w:firstLine"));
+        let mut hang_tw = existing_ind
+            .as_deref()
+            .and_then(|el| attr_u32_in_tag(el, "w:hanging"));
+        if let Some(pt) = patch.indent_left_pt {
+            if pt.is_finite() {
+                left_tw = Some((pt.clamp(0.0, 1440.0) * 20.0).round() as u32);
+            }
+        }
+        if let Some(pt) = patch.indent_right_pt {
+            if pt.is_finite() {
+                right_tw = Some((pt.clamp(0.0, 1440.0) * 20.0).round() as u32);
+            }
+        }
+        if let Some(pt) = patch.first_line_indent_pt {
+            if pt.is_finite() {
+                let clamped = pt.clamp(-1440.0, 1440.0);
+                if clamped >= 0.0 {
+                    first_tw = Some((clamped * 20.0).round() as u32);
+                    hang_tw = None;
+                } else {
+                    hang_tw = Some(((-clamped) * 20.0).round() as u32);
+                    first_tw = None;
+                }
+            }
+        }
+        let mut ind_attrs = String::new();
+        if let Some(v) = left_tw {
+            ind_attrs.push_str(&format!(r#" w:left="{v}""#));
+        }
+        if let Some(v) = right_tw {
+            ind_attrs.push_str(&format!(r#" w:right="{v}""#));
+        }
+        if let Some(v) = first_tw {
+            ind_attrs.push_str(&format!(r#" w:firstLine="{v}""#));
+        }
+        if let Some(v) = hang_tw {
+            ind_attrs.push_str(&format!(r#" w:hanging="{v}""#));
+        }
+        if !ind_attrs.is_empty() {
+            add.push_str(&format!("<w:ind{ind_attrs}/>"));
+        }
     }
 
     // 開標籤沿用原文明（帶廠商擴充屬性的 `<w:pPr pt14:Unid="…">` 語料實測

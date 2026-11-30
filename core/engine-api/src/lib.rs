@@ -3063,9 +3063,25 @@ impl Engine {
     /// 段落流裡），故尾註頁沒有 caret 落點（回 None）。取捨：編輯面不觸
     /// 尾註——尾註文字的編輯屬後續卡（F3b），本卡只做發射。
     pub fn caret_rect_json(&self, para: usize, cp: usize) -> Option<String> {
-        self.layout
-            .caret_rect(CaretPos { para, cp })
-            .and_then(|r| serde_json::to_string(&r).ok())
+        let mut r = self.layout.caret_rect(CaretPos { para, cp })?;
+        let is_first = self
+            .layout
+            .pages()
+            .get(r.page)
+            .and_then(|pg| {
+                pg.lines
+                    .iter()
+                    .find(|l| {
+                        l.para_index == para
+                            && cp >= l.char_offset
+                            && cp <= l.char_offset + l.text.chars().count()
+                    })
+                    .map(|l| l.char_offset == 0)
+            })
+            .unwrap_or(cp == 0);
+        let indent = para_line_indent_pt(self.eff_paragraphs().get(para), is_first);
+        r.x_pt += indent;
+        serde_json::to_string(&r).ok()
     }
 
     /// 頁面點擊 (page, x_pt, y_pt) → caret JSON（canvas→輸入端反向契約）。
@@ -3537,6 +3553,7 @@ impl Engine {
                 Some(cl) if (l.col as usize) < cl.n => p.margin_left_pt + cl.col_x[l.col as usize],
                 _ => p.margin_left_pt,
             };
+            let base_x = base_x + para_line_indent_pt(para, l.char_offset == 0);
             emit_line_run_items(&mut items, base_x, y, size, l, para);
         }
         // 頁底註腳層（F2b-2）：分隔線（Rule）＋條目文字＋正文錨點記號。
@@ -12756,4 +12773,18 @@ mod tests {
             "第 2 頁不得再掛頁面釘定群組"
         );
     }
+}
+
+/// 計算段落該行的水平縮排偏移（pt）：`left + (首行 ? first_line_or_neg_hanging : 0)`，下界夾緊為 0。
+fn para_line_indent_pt(para: Option<&quire_ooxml::Paragraph>, is_first_line: bool) -> f32 {
+    let Some(p) = para else {
+        return 0.0;
+    };
+    let left = p.indent_left_pt.unwrap_or(0.0).max(0.0);
+    let first = if is_first_line {
+        p.first_line_indent_pt.unwrap_or(0.0)
+    } else {
+        0.0
+    };
+    (left + first).max(0.0)
 }
