@@ -317,6 +317,22 @@ fn malformed_cell_refs_outside_excel_grid_get_no_coordinates() {
     );
 }
 
+/// 第二輪必修 7：欄字母溢位 u32 時必須整組座標不猜（與越界一致回
+/// `(None, None)`），不得留下 `(row, None)` 的半套座標。
+#[test]
+fn overflowing_column_letters_do_not_leave_partial_coordinates() {
+    let xml = br#"<worksheet><sheetData>
+      <row r="1"><c r="AAAAAAAAAAAAAAA1"><v>1</v></c></row>
+    </sheetData></worksheet>"#;
+    let sc = read_sheet_cells(xml, None);
+    let cell = &sc.rows[0].cells[0];
+    assert_eq!(
+        (cell.row, cell.col),
+        (None, None),
+        "欄字母溢位必須整組座標不猜，不得回 (Some(row), None)"
+    );
+}
+
 /// P0-2：5 萬項線性運算鏈與 `1%%%...` 深巢後綴都不得爆棧（含遞迴 Drop），
 /// 必須在 token／節點總量上限處誠實回 ParseError。
 #[test]
