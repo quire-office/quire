@@ -23,14 +23,19 @@
 //! 純 std＋quick-xml＋復用的 ZipBundle，無檔案系統相依 → wasm32 可編譯。
 
 mod cells;
+pub mod formula;
 mod model;
 mod qx;
 mod styles;
 
 pub use cells::{
-    read_shared_strings, read_sheet_cells, read_sheet_cells_with_styles, Cell, CellValue,
-    DimensionStatus, RowCells, ScannedExtent, SharedStringItem, SharedStrings, SheetCells,
-    SHARED_STRINGS_PART,
+    read_shared_strings, read_sheet_cells, read_sheet_cells_with_styles, Cell, CellFormula,
+    CellValue, ColDef, DimensionStatus, FormulaType, MergeRange, RowCells, ScannedExtent,
+    SharedStringItem, SharedStrings, SheetCells, SHARED_STRINGS_PART,
+};
+pub use formula::{
+    parse_formula, BinaryOp, CellRef, EvalValue, EvaluatedCell, EvaluatedSheet, Expr, FormulaError,
+    RangeRef, UnaryOp, WorkbookEvaluator,
 };
 pub use model::{
     read_content_types, read_sheet_stats, read_workbook, read_workbook_rels, ContentTypes,
@@ -244,5 +249,10 @@ impl XlsxBundle {
             self.shared_strings().as_ref(),
             Some(&styles),
         ))
+    }
+
+    /// 建立跨表公式求值器（X3，純讀取投影；不修改容器位元組）。
+    pub fn evaluator(&self) -> WorkbookEvaluator {
+        WorkbookEvaluator::from_bundle(self)
     }
 }

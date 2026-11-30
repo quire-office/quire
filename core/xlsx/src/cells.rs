@@ -19,6 +19,7 @@
 //! `XlsxBundle::shared_strings`／`XlsxBundle::sheet_cells`（只讀）。
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 use crate::model::attr_val;
 use crate::styles::{EffectiveStyle, StyleSheetModel};
@@ -214,6 +215,61 @@ pub enum CellValue {
     Empty,
 }
 
+/// `<c><f>` 公式型態（ECMA-376 §18.18.6 `ST_CellFormulaType`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FormulaType {
+    Normal,
+    Shared,
+    Array,
+    DataTable,
+    Unknown(String),
+}
+
+impl FormulaType {
+    fn from_attr(v: Option<&str>) -> Self {
+        match v.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            None | Some("normal") => Self::Normal,
+            Some("shared") => Self::Shared,
+            Some("array") => Self::Array,
+            Some("datatable") => Self::DataTable,
+            Some(other) => Self::Unknown(other.to_string()),
+        }
+    }
+}
+
+/// 儲存格公式投影（`<c><f ...>...</f></c>`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CellFormula {
+    pub formula_type: FormulaType,
+    /// 公式本體（不含前置 `=`；共享公式子格會自動依 master 位移展開）。
+    pub text: Option<String>,
+    /// 共享／陣列公式的 `f/@ref` 範圍宣告（如 `"C1:C10"`）。
+    pub ref_range: Option<String>,
+    /// 共享公式群組索引 `f/@si`。
+    pub si: Option<u32>,
+}
+
+/// 工作表欄寬與隱藏定義（`<cols><col .../></cols>`）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ColDef {
+    pub min: u32,
+    pub max: u32,
+    pub width: Option<f64>,
+    pub custom_width: bool,
+    pub hidden: bool,
+}
+
+/// 合併儲存格範圍（`<mergeCells><mergeCell ref="A1:C2"/></mergeCells>`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeRange {
+    pub reference: String,
+    pub min_row: u32,
+    pub min_col: u32,
+    pub max_row: u32,
+    pub max_col: u32,
+}
+
 /// 一個 cell 的投影（位置＋宣告型別＋值＋樣式索引＋有效樣式；只讀）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Cell {
@@ -228,6 +284,8 @@ pub struct Cell {
     pub s: Option<u32>,
     /// 儲存格有效樣式投影（設計書 §2.3；若解析器有傳入 styles 則計算出 EffectiveStyle，否則為 None）。
     pub style: Option<EffectiveStyle>,
+    /// 儲存格公式投影（X3；`<c><f>`，無公式為 None）。
+    pub formula: Option<CellFormula>,
 }
 
 /// 一個 `<row>` 的投影（跳號照實：row 20/21 缺席就缺席，不虛構填充）。
@@ -238,6 +296,10 @@ pub struct RowCells {
     pub number: Option<u32>,
     /// `row/@spans` 原樣（缺屬性＝None——LO 輸出全無 spans，corpus 實證）。
     pub spans: Option<String>,
+    /// 列高（`row/@ht`，pt；缺省為 None）。
+    pub height: Option<f64>,
+    /// 是否隱藏（`row/@hidden`）。
+    pub hidden: bool,
     /// 本 row 直接子 cell 序列（宣告序）。
     pub cells: Vec<Cell>,
 }
@@ -299,6 +361,10 @@ pub struct SheetCells {
     pub rows: Vec<RowCells>,
     /// 已投影 cell 總數（含非法／缺 ref 者——存在性照報）。
     pub cell_count: usize,
+    /// 欄寬與隱藏定義（`<cols><col .../>`）。
+    pub cols: Vec<ColDef>,
+    /// 合併儲存格範圍（`<mergeCells><mergeCell .../>`）。
+    pub merge_cells: Vec<MergeRange>,
     /// true＝未見根 element 閉合（XML 截斷／畸形）：已讀條目照常回報。
     pub truncated: bool,
 }
@@ -325,9 +391,12 @@ pub fn read_sheet_cells_with_styles(
     let mut closed = false;
     // 進行中狀態（以「該標籤 Start 入棧後的深度」為鍵，End/彈棧時核銷）：
     let mut sd_active = false; // 在 sheetData 內
+    let mut cols_active = false;
+    let mut merge_active = false;
     let mut row: Option<(usize, RowCells)> = None;
     let mut cell: Option<(usize, CellBuilder)> = None;
     let mut v_depth: Option<usize> = None;
+    let mut f_depth: Option<usize> = None;
     let mut is_depth: Option<usize> = None;
     let mut t_depth: Option<usize> = None; // is 子樹的 t（inlineStr 文字）
     let mut root_depth_seen = false;
@@ -348,6 +417,18 @@ pub fn read_sheet_cells_with_styles(
                         out.dimension = attr_val(&e, b"ref");
                     }
                     "sheetData" if d == 2 => sd_active = true,
+                    "cols" if d == 2 => cols_active = true,
+                    "mergeCells" if d == 2 => merge_active = true,
+                    "col" if cols_active && d == 3 => {
+                        if let Some(cd) = parse_col_def(&e) {
+                            out.cols.push(cd);
+                        }
+                    }
+                    "mergeCell" if merge_active && d == 3 => {
+                        if let Some(mr) = parse_merge_cell(&e) {
+                            out.merge_cells.push(mr);
+                        }
+                    }
                     "row" if sd_active && d == 3 && row.is_none() => {
                         row = Some((
                             d,
@@ -356,6 +437,12 @@ pub fn read_sheet_cells_with_styles(
                                     .as_deref()
                                     .and_then(|v| v.trim().parse::<u32>().ok()),
                                 spans: attr_val(&e, b"spans"),
+                                height: attr_val(&e, b"ht")
+                                    .as_deref()
+                                    .and_then(|v| v.trim().parse::<f64>().ok()),
+                                hidden: crate::model::parse_bool_attr(
+                                    attr_val(&e, b"hidden").as_deref(),
+                                ),
                                 cells: Vec::new(),
                             },
                         ));
@@ -374,8 +461,22 @@ pub fn read_sheet_cells_with_styles(
                                 v_seen: false,
                                 is_runs: 0,
                                 is_text: String::new(),
+                                formula: None,
                             },
                         ));
+                    }
+                    "f" if cell.is_some() && d == 5 && stack[3] == "c" => {
+                        if let Some((_, c)) = cell.as_mut() {
+                            c.formula = Some(CellFormula {
+                                formula_type: FormulaType::from_attr(attr_val(&e, b"t").as_deref()),
+                                text: Some(String::new()),
+                                ref_range: attr_val(&e, b"ref"),
+                                si: attr_val(&e, b"si")
+                                    .as_deref()
+                                    .and_then(|v| v.trim().parse::<u32>().ok()),
+                            });
+                        }
+                        f_depth = Some(d);
                     }
                     "v" if cell.is_some() && d == 5 && stack[3] == "c" => {
                         if let Some((_, c)) = cell.as_mut() {
@@ -411,12 +512,28 @@ pub fn read_sheet_cells_with_styles(
                     "dimension" if stack.len() == 1 && out.dimension.is_none() => {
                         out.dimension = attr_val(&e, b"ref");
                     }
+                    "col" if cols_active && stack.len() == 2 => {
+                        if let Some(cd) = parse_col_def(&e) {
+                            out.cols.push(cd);
+                        }
+                    }
+                    "mergeCell" if merge_active && stack.len() == 2 => {
+                        if let Some(mr) = parse_merge_cell(&e) {
+                            out.merge_cells.push(mr);
+                        }
+                    }
                     "row" if sd_active && stack.len() == 2 && row.is_none() => {
                         let rc = RowCells {
                             number: attr_val(&e, b"r")
                                 .as_deref()
                                 .and_then(|v| v.trim().parse::<u32>().ok()),
                             spans: attr_val(&e, b"spans"),
+                            height: attr_val(&e, b"ht")
+                                .as_deref()
+                                .and_then(|v| v.trim().parse::<f64>().ok()),
+                            hidden: crate::model::parse_bool_attr(
+                                attr_val(&e, b"hidden").as_deref(),
+                            ),
                             cells: Vec::new(),
                         };
                         out.cell_count += rc.cells.len();
@@ -434,8 +551,21 @@ pub fn read_sheet_cells_with_styles(
                             v_seen: false,
                             is_runs: 0,
                             is_text: String::new(),
+                            formula: None,
                         };
                         finish_cell(&mut out, row.as_mut().map(|(_, r)| r), b, sst, styles);
+                    }
+                    "f" if cell.is_some() && stack.len() == 4 && stack[3] == "c" => {
+                        if let Some((_, c)) = cell.as_mut() {
+                            c.formula = Some(CellFormula {
+                                formula_type: FormulaType::from_attr(attr_val(&e, b"t").as_deref()),
+                                text: None,
+                                ref_range: attr_val(&e, b"ref"),
+                                si: attr_val(&e, b"si")
+                                    .as_deref()
+                                    .and_then(|v| v.trim().parse::<u32>().ok()),
+                            });
+                        }
                     }
                     "v" if cell.is_some() && stack.len() == 4 && stack[3] == "c" => {
                         // `<v/>`：值標籤存在但零文字 → Some("")（與缺 v 分家）。
@@ -457,6 +587,12 @@ pub fn read_sheet_cells_with_styles(
                             buf.push_str(&v);
                         }
                     }
+                } else if f_depth == Some(stack.len()) {
+                    if let (Some((_, c)), Ok(v)) = (cell.as_mut(), crate::qx::unescape_text(&e)) {
+                        if let Some(buf) = c.formula.as_mut().and_then(|f| f.text.as_mut()) {
+                            buf.push_str(&v);
+                        }
+                    }
                 } else if t_depth == Some(stack.len()) {
                     if let (Some((_, c)), Ok(v)) = (cell.as_mut(), crate::qx::unescape_text(&e)) {
                         c.is_text.push_str(&v);
@@ -469,6 +605,14 @@ pub fn read_sheet_cells_with_styles(
                         (cell.as_mut(), crate::qx::resolve_general_ref(&e))
                     {
                         if let Some(buf) = c.v.as_mut() {
+                            buf.push_str(&v);
+                        }
+                    }
+                } else if f_depth == Some(stack.len()) {
+                    if let (Some((_, c)), Ok(v)) =
+                        (cell.as_mut(), crate::qx::resolve_general_ref(&e))
+                    {
+                        if let Some(buf) = c.formula.as_mut().and_then(|f| f.text.as_mut()) {
                             buf.push_str(&v);
                         }
                     }
@@ -488,6 +632,16 @@ pub fn read_sheet_cells_with_styles(
                 if tag == "v" && v_depth == Some(stack.len()) {
                     v_depth = None;
                 }
+                if tag == "f" && f_depth == Some(stack.len()) {
+                    if let Some((_, c)) = cell.as_mut() {
+                        if let Some(f) = c.formula.as_mut() {
+                            if f.text.as_deref() == Some("") {
+                                f.text = None;
+                            }
+                        }
+                    }
+                    f_depth = None;
+                }
                 if tag == "is" && is_depth == Some(stack.len()) {
                     is_depth = None;
                 }
@@ -503,6 +657,12 @@ pub fn read_sheet_cells_with_styles(
                 if tag == "sheetData" && stack.len() == 2 && sd_active {
                     sd_active = false;
                 }
+                if tag == "cols" && stack.len() == 2 && cols_active {
+                    cols_active = false;
+                }
+                if tag == "mergeCells" && stack.len() == 2 && merge_active {
+                    merge_active = false;
+                }
                 if stack.len() == 1 && root_tag == Some(tag) {
                     closed = true;
                 }
@@ -517,6 +677,7 @@ pub fn read_sheet_cells_with_styles(
                 if cell.is_some() && stack.len() < 4 {
                     cell = None;
                     v_depth = None;
+                    f_depth = None;
                     is_depth = None;
                     t_depth = None;
                 }
@@ -536,6 +697,8 @@ pub fn read_sheet_cells_with_styles(
         out.rows.push(rc);
     }
     out.truncated = !closed && !xml.is_empty();
+    // 展開共享公式子格（依 master 的 si 與相對位移計算公式文字）。
+    expand_shared_formulas(&mut out);
     // 交叉對照（宣告原值保留在 out.dimension，這裡只出結論）。
     out.scanned = scanned_extent(&out);
     out.dimension_status = classify_dimension(out.dimension.as_deref(), out.scanned);
@@ -551,6 +714,7 @@ struct CellBuilder {
     v_seen: bool,
     is_runs: u32,
     is_text: String,
+    formula: Option<CellFormula>,
 }
 
 /// cell 收尾：按 t 型錄投影值＋解析座標，塞入進行中 row（無 row 則以
@@ -640,6 +804,7 @@ fn finish_cell(
         value,
         s: b.s,
         style,
+        formula: b.formula,
     };
     match row {
         Some(r) => r.cells.push(c),
@@ -648,6 +813,8 @@ fn finish_cell(
             out.rows.push(RowCells {
                 number: None,
                 spans: None,
+                height: None,
+                hidden: false,
                 cells: vec![c],
             });
         }
@@ -656,9 +823,20 @@ fn finish_cell(
 
 // ---------------------------------------------------------------- ref／dimension 工具
 
+/// Excel 網格邊界：列 `1..=1_048_576`、欄 `1..=16_384`（XFD）。不可信輸入裡的
+/// `r="A0"`／`r="A4294967295"` 這類越界宣告在 ECMA-376 與 Excel 都無法表示，
+/// 一律視同非法座標（不進網格索引、不撐大工作表外框）。
+pub(crate) const GRID_MAX_ROW: u32 = 1_048_576;
+pub(crate) const GRID_MAX_COL: u32 = 16_384;
+
 /// A1 式 ref → (row, col)（A=1；`$` 絕對引用記號純語法，先剝除）。
 /// 非法 ref（空、無字母欄、無數字列、混雜如 "A7F"）→ (None, None)：座標不猜，
 /// ref 原字串由 caller 保留。
+///
+/// **網格邊界強制**（P0-1 溢位源頭封堵）：列號必須落在 `1..=GRID_MAX_ROW`、
+/// 欄號必須落在 `1..=GRID_MAX_COL`，越界者（含 `row = 0` 與 `A4294967295`）
+/// 一律 `(None, None)`。這同時擋掉 u32 算術溢位 panic，也擋掉 `RATE1`／
+/// `TOTAL1` 這類定義名稱被誤判成超大欄號儲存格而靜默回 0。
 pub(crate) fn parse_cell_ref(reference: &str) -> (Option<u32>, Option<u32>) {
     let s: String = reference.trim().chars().filter(|&c| c != '$').collect();
     if s.is_empty() {
@@ -676,7 +854,11 @@ pub(crate) fn parse_cell_ref(reference: &str) -> (Option<u32>, Option<u32>) {
     {
         return (None, None);
     }
-    let row = row_part.parse::<u32>().ok();
+    let row = match row_part.parse::<u32>() {
+        Ok(r) if (1..=GRID_MAX_ROW).contains(&r) => Some(r),
+        // 列號為 0、超過網格下界、或溢 u32：列不猜（連同欄一併拒收）。
+        _ => return (None, None),
+    };
     let mut col: u32 = 0;
     for b in col_part.bytes().map(|b| (b | 0x20) - b'a' + 1) {
         col = match col
@@ -684,8 +866,12 @@ pub(crate) fn parse_cell_ref(reference: &str) -> (Option<u32>, Option<u32>) {
             .and_then(|v| v.checked_add(u32::from(b)))
         {
             Some(v) => v,
-            None => return (row, None), // 欄字母溢出 u32：欄不猜、列照報
+            None => return (None, None), // 欄字母溢出 u32：整組座標不猜（與越界一致）
         };
+    }
+    if col > GRID_MAX_COL {
+        // 超出 XFD：這不是儲存格參考（多半是定義名稱），座標不猜。
+        return (None, None);
     }
     (row, Some(col))
 }
@@ -791,7 +977,12 @@ fn local_tag(name: &[u8]) -> &'static str {
         b"row" => "row",
         b"c" => "c",
         b"v" => "v",
+        b"f" => "f",
         b"t" => "t",
+        b"cols" => "cols",
+        b"col" => "col",
+        b"mergeCells" => "mergeCells",
+        b"mergeCell" => "mergeCell",
         b"is" => "is",
         b"r" => "r",
         b"sst" => "sst",
@@ -804,6 +995,210 @@ fn attr_u64(e: &quick_xml::events::BytesStart, key: &[u8]) -> Option<u64> {
     attr_val(e, key)
         .as_deref()
         .and_then(|v| v.trim().parse::<u64>().ok())
+}
+
+fn parse_col_def(e: &quick_xml::events::BytesStart) -> Option<ColDef> {
+    let min = attr_val(e, b"min")?.trim().parse::<u32>().ok()?;
+    let max = attr_val(e, b"max")?.trim().parse::<u32>().ok()?;
+    Some(ColDef {
+        min,
+        max,
+        width: attr_val(e, b"width")
+            .as_deref()
+            .and_then(|v| v.trim().parse::<f64>().ok()),
+        custom_width: crate::model::parse_bool_attr(attr_val(e, b"customWidth").as_deref()),
+        hidden: crate::model::parse_bool_attr(attr_val(e, b"hidden").as_deref()),
+    })
+}
+
+fn parse_merge_cell(e: &quick_xml::events::BytesStart) -> Option<MergeRange> {
+    let reference = attr_val(e, b"ref")?;
+    let extent = parse_dimension(&reference)?;
+    Some(MergeRange {
+        reference,
+        min_row: extent.min_row,
+        min_col: extent.min_col,
+        max_row: extent.max_row,
+        max_col: extent.max_col,
+    })
+}
+
+/// 展開共享公式（`t="shared"`）：依每個 `si` 群組的 master 公式與相對座標位移還原各子格公式。
+fn expand_shared_formulas(sc: &mut SheetCells) {
+    let mut masters: HashMap<u32, (u32, u32, String)> = HashMap::new();
+    for r in &sc.rows {
+        for c in &r.cells {
+            if let Some(f) = &c.formula {
+                if f.formula_type == FormulaType::Shared {
+                    if let (Some(si), Some(text), Some(row), Some(col)) =
+                        (f.si, f.text.as_ref(), c.row, c.col)
+                    {
+                        if !text.is_empty() {
+                            masters.entry(si).or_insert((row, col, text.clone()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if masters.is_empty() {
+        return;
+    }
+    for r in &mut sc.rows {
+        for c in &mut r.cells {
+            let (Some(row), Some(col)) = (c.row, c.col) else {
+                continue;
+            };
+            if let Some(f) = &mut c.formula {
+                if f.formula_type == FormulaType::Shared && f.text.is_none() {
+                    if let Some((m_row, m_col, m_text)) = f.si.and_then(|si| masters.get(&si)) {
+                        let dr = i64::from(row) - i64::from(*m_row);
+                        let dc = i64::from(col) - i64::from(*m_col);
+                        f.text = Some(shift_formula_refs(m_text, dr, dc));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 依 `(dr, dc)` 位移公式中的相對 A1 參照（跳過雙引號字串、單引號工作表名與函式名；保留 `$` 絕對鎖定）。
+pub(crate) fn shift_formula_refs(formula: &str, dr: i64, dc: i64) -> String {
+    if dr == 0 && dc == 0 {
+        return formula.to_string();
+    }
+    let bytes = formula.as_bytes();
+    let mut out = String::with_capacity(formula.len() + 8);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        // 跳過雙引號字串字面值
+        if b == b'"' {
+            out.push('"');
+            i += 1;
+            while i < bytes.len() {
+                let ch = formula[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+                if ch == '"' {
+                    if i < bytes.len() && bytes[i] == b'"' {
+                        out.push('"');
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        // 跳過單引號工作表名
+        if b == b'\'' {
+            out.push('\'');
+            i += 1;
+            while i < bytes.len() {
+                let ch = formula[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+                if ch == '\'' {
+                    if i < bytes.len() && bytes[i] == b'\'' {
+                        out.push('\'');
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        // 檢查是否為 A1 參照起點（前字元不得為識別字字元）
+        let prev_is_ident =
+            i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'_' | b'.'));
+        if !prev_is_ident && (b == b'$' || b.is_ascii_alphabetic()) {
+            if let Some((shifted, next_i)) = try_shift_cell_token(formula, i, dr, dc) {
+                out.push_str(&shifted);
+                i = next_i;
+                continue;
+            }
+        }
+        let ch = formula[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn try_shift_cell_token(formula: &str, start: usize, dr: i64, dc: i64) -> Option<(String, usize)> {
+    let bytes = formula.as_bytes();
+    let mut i = start;
+    let abs_col = i < bytes.len() && bytes[i] == b'$';
+    if abs_col {
+        i += 1;
+    }
+    let col_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+        i += 1;
+    }
+    let col_len = i - col_start;
+    if col_len == 0 || col_len > 3 {
+        return None;
+    }
+    let abs_row = i < bytes.len() && bytes[i] == b'$';
+    if abs_row {
+        i += 1;
+    }
+    let row_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == row_start {
+        return None;
+    }
+    // 若緊接 '('（函式名）或 '!'（工作表名）或識別字字元，非 A1 參照
+    if i < bytes.len()
+        && (bytes[i] == b'('
+            || bytes[i] == b'!'
+            || bytes[i].is_ascii_alphanumeric()
+            || bytes[i] == b'_'
+            || bytes[i] == b'.')
+    {
+        return None;
+    }
+    let col_str = &formula[col_start..col_start + col_len];
+    let row_str = &formula[row_start..i];
+    let (Some(row), Some(col)) = parse_cell_ref(&format!("{col_str}{row_str}")) else {
+        return None;
+    };
+    if row == 0 || col == 0 || col > 16384 || row > 1_048_576 {
+        return None;
+    }
+    let new_col = if abs_col {
+        col
+    } else {
+        let c = i64::from(col) + dc;
+        if !(1..=16384).contains(&c) {
+            return Some(("#REF!".to_string(), i));
+        }
+        c as u32
+    };
+    let new_row = if abs_row {
+        row
+    } else {
+        let r = i64::from(row) + dr;
+        if !(1..=1_048_576).contains(&r) {
+            return Some(("#REF!".to_string(), i));
+        }
+        r as u32
+    };
+    let mut s = String::new();
+    if abs_col {
+        s.push('$');
+    }
+    s.push_str(&col_letters(new_col));
+    if abs_row {
+        s.push('$');
+    }
+    s.push_str(&new_row.to_string());
+    Some((s, i))
 }
 
 #[cfg(test)]

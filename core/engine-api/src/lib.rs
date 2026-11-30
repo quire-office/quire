@@ -4024,6 +4024,40 @@ impl XlsxDoc {
     pub fn untouched_is_byte_identical(&self) -> Result<bool, EngineError> {
         Ok(self.save_xlsx()? == self.original)
     }
+
+    /// 指定工作表的 cell／公式／樣式／欄寬／合併格 JSON 投影（X1b/X2/X3）。
+    pub fn sheet_cells_json(&self, sheet_name: &str) -> Option<String> {
+        let model = self.bundle.workbook_model();
+        let sheet = model
+            .sheets
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(sheet_name))?;
+        let part = sheet.part.as_deref()?;
+        let sc = self.bundle.sheet_cells(part)?;
+        serde_json::to_string(&sc).ok()
+    }
+
+    /// 求值指定工作表的公式並輸出 JSON（X3；含快取核對統計）。
+    pub fn evaluate_sheet_json(&self, sheet_name: &str) -> Option<String> {
+        let mut ev = self.bundle.evaluator();
+        let evaluated = ev.evaluate_sheet(sheet_name)?;
+        serde_json::to_string(&evaluated).ok()
+    }
+
+    /// 求值整份活頁簿全部工作表並輸出 JSON 陣列（X3）。
+    pub fn evaluate_workbook_json(&self) -> String {
+        let mut ev = self.bundle.evaluator();
+        let names: Vec<String> = ev.sheet_names().into_iter().map(str::to_string).collect();
+        let sheets: Vec<_> = names.iter().filter_map(|n| ev.evaluate_sheet(n)).collect();
+        serde_json::to_string(&sheets).unwrap_or_else(|_| "[]".to_string())
+    }
+
+    /// 求值單一儲存格（如 `("Sheet1", "C4")`）並輸出 `EvalValue` JSON（X3）。
+    pub fn evaluate_cell_json(&self, sheet_name: &str, cell_ref: &str) -> String {
+        let mut ev = self.bundle.evaluator();
+        let val = ev.evaluate_cell_ref(sheet_name, cell_ref);
+        serde_json::to_string(&val).unwrap_or_else(|_| "null".to_string())
+    }
 }
 
 /// XLSX 離線對照：原始位元組 vs 存回位元組的 zip 結構級 diff（CLI --check 用）。

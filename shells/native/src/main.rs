@@ -62,6 +62,8 @@ fn main() -> ExitCode {
                 --check 斷言 byte-identical（zip 結構級，不碰內容）。
                 dir＝遞迴掃 *.xlsx 與 *.xlsm。非零離開碼＝有失真。
       quire-cli xlsx-info <file.xlsx>       workbook 最小模型 JSON（sheet 清單/
+      quire-cli xlsx-cells <file.xlsx> <sheet>  工作表儲存格／公式／樣式／合併格 JSON
+      quire-cli xlsx-eval <file.xlsx> [sheet]   公式引擎求值結果與快取核對 JSON
                 definedNames 計數/rels 對照/dimension+row 計數）。
       quire-cli odt-render <file.odt>       ODT 文字流投影＋頁面幾何：讀 .odt →
                 text:p/text:h＋字級級聯投影 → layout（頁寬高與四邊邊距取自
@@ -105,6 +107,16 @@ fn main() -> ExitCode {
     }
     if cmd == "xlsx-info" {
         return xlsx_info(&args[2]);
+    }
+    if cmd == "xlsx-cells" {
+        if args.len() < 4 {
+            eprintln!("用法：quire-cli xlsx-cells <file.xlsx> <sheet>");
+            return ExitCode::from(2);
+        }
+        return xlsx_cells(&args[2], &args[3]);
+    }
+    if cmd == "xlsx-eval" {
+        return xlsx_eval(&args[2], args.get(3).map(String::as_str));
     }
     if cmd == "odt-render" {
         return odt_render(&args[2]);
@@ -813,6 +825,66 @@ fn xlsx_info(path: &str) -> ExitCode {
             println!("{}", doc.workbook_model_json());
             ExitCode::SUCCESS
         }
+        Err(e) => {
+            eprintln!("開啟失敗 {path}: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// xlsx-cells 子命令：指定工作表的 cell／公式／樣式／欄寬／合併格 JSON 直出。
+fn xlsx_cells(path: &str, sheet: &str) -> ExitCode {
+    let bytes = match read_file_bounded(Path::new(path)) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("讀檔失敗 {path}: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    match XlsxDoc::from_xlsx_bytes(&bytes) {
+        Ok(doc) => match doc.sheet_cells_json(sheet) {
+            Some(json) => {
+                println!("{json}");
+                ExitCode::SUCCESS
+            }
+            None => {
+                eprintln!("找不到工作表 '{sheet}'");
+                ExitCode::from(1)
+            }
+        },
+        Err(e) => {
+            eprintln!("開啟失敗 {path}: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// xlsx-eval 子命令：以 X3 公式引擎求值指定工作表（或整份活頁簿）並輸出 JSON。
+fn xlsx_eval(path: &str, sheet: Option<&str>) -> ExitCode {
+    let bytes = match read_file_bounded(Path::new(path)) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("讀檔失敗 {path}: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    match XlsxDoc::from_xlsx_bytes(&bytes) {
+        Ok(doc) => match sheet {
+            Some(name) => match doc.evaluate_sheet_json(name) {
+                Some(json) => {
+                    println!("{json}");
+                    ExitCode::SUCCESS
+                }
+                None => {
+                    eprintln!("找不到工作表 '{name}'");
+                    ExitCode::from(1)
+                }
+            },
+            None => {
+                println!("{}", doc.evaluate_workbook_json());
+                ExitCode::SUCCESS
+            }
+        },
         Err(e) => {
             eprintln!("開啟失敗 {path}: {e}");
             ExitCode::from(1)
