@@ -37,6 +37,7 @@ const MAX_PARSE_DEPTH: usize = 128;
 /// - debug @2MiB（libtest 預設）：60 層過／70 層爆（≈30KB/層，巨型
 ///   `eval_call` match 的 debug 棧框遠大於 release）。
 /// - debug @8MiB：≤200 過／255 爆；debug @16MiB：300 全過。
+///
 /// 結論：預算數值校準以 release/wasm 出貨面為準；debug 面「70+ 層重鏈在
 /// 預設棧 SIGABRT」是建置形態的天然棧深、非引擎缺陷，故守門考卷
 /// （`pm_heavy_function_chain_honest_under_big_stack`）必須顯式在大棧

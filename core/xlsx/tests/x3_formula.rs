@@ -1212,9 +1212,8 @@ fn corpus_all_80_files_evaluate_without_panic_and_preserve_roundtrip() {
 #[test]
 fn pm_heavy_function_chain_honest_under_big_stack() {
     fn build_chain(rows: u32) -> Vec<u8> {
-        let mut rows_xml = format!(
-            "<worksheet><sheetData><row r=\"{rows}\"><c r=\"A{rows}\"><v>7</v></c></row>"
-        );
+        let mut rows_xml =
+            format!("<worksheet><sheetData><row r=\"{rows}\"><c r=\"A{rows}\"><v>7</v></c></row>");
         for r in (1..rows).rev() {
             rows_xml.push_str(&format!(
                 "<row r=\"{r}\"><c r=\"A{r}\"><f>IFERROR(A{r2},0)</f></c></row>",
