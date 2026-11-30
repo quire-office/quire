@@ -29,18 +29,21 @@ const MAX_PARSE_DEPTH: usize = 128;
 /// `cell_depth` 與 `ast_depth` 各自獨立時，惡意檔可用「深相依鏈 × 每格深 AST」
 /// 疊出數十萬層真實 Rust 棧幀而爆棧；這裡用一條總量閘門同時封住乘積爆炸。
 ///
-/// 選值 512 的算式：
-/// - 合法 100 列巢狀 IF 鏈每跳約 4 幀（跨格 1＋AST 分支 3），共約 400 幀，
-///   512 留有 112 幀餘裕；本輪 100 列 IF 考卷即據此由紅轉綠。
-/// - 乘積爆棧考卷（150 格 × 400 項）在第 512 幀之前就由本閘門回 `DepthLimit`，
-///   不會真的遞迴到 6 萬層。
-/// - 實際棧用量不等於預算單位：debug 下 `eval_expr_inner` 棧框約 1.6KB、
-///   `eval_cell` 約 1.2KB；單看一般 AST 滿載 512×1.6KB≈0.8MB。原本最佔
-///   空間的 `IF` 已移出巨型 `eval_call`（debug 每層約 28KB），改走獨立
-///   輕量路徑；100 列 IF 鏈（約 397 幀）以 1MB 執行緒棧實跑可通過（debug
-///   約需 0.94MB，release／wasm 棧框更小），故不再有「65 列即誤殺」。
-///   正式 wasm32 以 1MB 預設棧執行 release 建置仍有餘裕；本輪十閘的 wasm
-///   檢查為 `cargo check`，另以 libtest 1MB 棧實跑作為保守代理。
+/// 選值 512 的安全論證（PM 崩潰曲面實測，IFERROR 型每跳 2 幀的重函式鏈，
+/// binary 直跑、RUST_MIN_STACK 控制棧；重鏈每跳耗 `eval_cell`＋`eval_call`
+/// 兩個棧框，是幀／真實幀比最 1:1 的近最壞形態）：
+/// - release @1MB 棧（wasm32 出貨代理）：500 真實層全過（≈2KB/層）。
+///   512 幀 ≈ 260 重鏈層 × ~2KB ≪ 1MB —— 出貨面安全，故 512 不縮。
+/// - debug @2MiB（libtest 預設）：60 層過／70 層爆（≈30KB/層，巨型
+///   `eval_call` match 的 debug 棧框遠大於 release）。
+/// - debug @8MiB：≤200 過／255 爆；debug @16MiB：300 全過。
+/// 結論：預算數值校準以 release/wasm 出貨面為準；debug 面「70+ 層重鏈在
+/// 預設棧 SIGABRT」是建置形態的天然棧深、非引擎缺陷，故守門考卷
+/// （`pm_heavy_function_chain_honest_under_big_stack`）必須顯式在大棧
+/// 執行緒跑，測「預算邏輯誠實回 DepthLimit」而非 debug 建置的天然棧深。
+/// 合法 100 列巢狀 IF 鏈（每跳 4 幀 ≈ 401 幀）在 512 下留 111 幀餘裕；
+/// `IF` 已移出巨型 `eval_call` 走 `eval_if` 輕量路徑。乘積爆棧考卷
+/// （150 格 × 400 項）在第 512 幀前即由本閘門回 `DepthLimit`。
 const MAX_EVAL_FRAMES: usize = 512;
 /// 單次求值呼叫鏈深度有效上限：與總幀同源，數學上永不先於 `MAX_EVAL_FRAMES`
 /// 觸發（保留獨立檢查只為防未來有人改動增量規則時失去防線）。
@@ -91,7 +94,7 @@ pub enum FormulaError {
 }
 
 impl FormulaError {
-    /// 是否為「引擎診斷錯誤」：這四者代表「本引擎還沒算出答案」，
+    /// 是否為「引擎診斷錯誤」：這五者代表「本引擎還沒算出答案」，
     /// 不是 Excel 會顯示的執行期錯誤碼。它們必須穿透
     /// `IFERROR`／`ISERROR`／`ISERR`，且不得與 Excel 快取值判為吻合
     /// （P1-4／P1-12：否則未實作就被灌進準確率）。
@@ -1717,6 +1720,11 @@ impl WorkbookEvaluator {
                 Ok((rows, cols, vals))
             }
             other => {
+                // 第五輪修復 4：單格引數也要受累計上限守，否則
+                // 「399,999 格範圍＋兩個單格引數」可把累計推過上限。
+                if self.expanded_cells as u64 + 1 > MAX_TOTAL_EXPANDED_CELLS as u64 {
+                    return Err(FormulaError::ExpansionLimit);
+                }
                 self.expanded_cells = self.expanded_cells.saturating_add(1);
                 Ok((1, 1, vec![self.eval_expr(other, ctx.ast())]))
             }

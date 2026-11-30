@@ -114,16 +114,22 @@ P1-9 時需一併補考卷（報告 F 區第 6 項列出的 `COUNTIF` 系列必�
    `1..11` 的巢狀 SUBTOTAL 排除本輪已實作。
 4. **隱式交集只實作條列／條欄兩種明確情形**：二維範圍或無交集一律
    `Unsupported("implicit intersection out of range")`，不猜。
-5. **深度預算選值（第四輪收口）**：`MAX_TOKENS=4096`／`MAX_AST_NODES=2048`
-   ／`MAX_PARSE_DEPTH=128`；**`MAX_EVAL_FRAMES=512` 是唯一硬閘門**（跨格不
-   歸零的總幀預算），`MAX_EVAL_DEPTH`／`MAX_CELL_DEPTH` 皆由它推導（同值，
-   數學上永不先觸發，只作對稱防線）。舊版 256 會讓合法 100 列巢狀 IF 鏈
-   （每跳約 4 幀、共約 400 幀）在 65 列就誤殺；512 留 112 幀餘裕。乘積爆棧
-   考卷（150 格 × 400 項）仍會先撞 512 回 `DepthLimit`，不會真的遞迴 6 萬層。
-   棧用量：debug 下 `eval_expr_inner` 約 1.6KB／`eval_cell` 約 1.2KB；一般
-   AST 滿載 512×1.6KB≈0.8MB。原本最佔空間的 `IF` 已移出巨型 `eval_call`
-   （debug 約 28KB 棧框）走獨立輕量路徑，100 列 IF 鏈（約 397 幀）以 1MB
-   執行緒棧實跑可過（debug 約需 0.94MB，release／wasm 更小）。`DepthLimit`／`ExpansionLimit`／`Circular`
+5. **深度預算選值（第四輪定值、第五輪以崩潰曲面實測重新校準論證）**：
+   `MAX_TOKENS=4096`／`MAX_AST_NODES=2048`／`MAX_PARSE_DEPTH=128`；
+   **`MAX_EVAL_FRAMES=512` 是唯一硬閘門**（跨格不歸零的總幀預算），
+   `MAX_EVAL_DEPTH`／`MAX_CELL_DEPTH` 皆由它推導（同值，數學上永不先觸發，
+   只作對稱防線）。舊版 256 會讓合法 100 列巢狀 IF 鏈（每跳約 4 幀、共約
+   401 幀）在 65 列就誤殺；512 留 111 幀餘裕。安全論證不再靠推估，改以
+   PM 崩潰曲面實測（IFERROR 型每跳 2 幀重鏈、binary 直跑、RUST_MIN_STACK
+   控制棧）：release @1MB（wasm 出貨代理）500 真實層全過（≈2KB/層），故
+   512（≈260 重鏈層）對出貨面安全、不縮；debug @2MiB（libtest 預設）約
+   68 層即 SIGABRT（巨型 `eval_call` debug 棧框 ≈30KB），屬建置形態天然
+   棧深而非引擎缺陷——重鏈守門考卷
+   `pm_heavy_function_chain_honest_under_big_stack` 因此顯式在 32MB 棧
+   執行緒跑，驗證「超預算誠實 `DepthLimit`、預算內算出正確值」，任何
+   建置下都不炸 suite。`IF` 已移出巨型 `eval_call` 走 `eval_if` 輕量路徑；
+   乘積爆棧考卷（150 格 × 400 項）在第 512 幀前即回 `DepthLimit`。
+   `DepthLimit`／`ExpansionLimit`／`Circular`
    一律不落地快取；確定性的 `Unsupported`／`ParseError` 可快取，但**碰過
    診斷的祖先格一律不落地**（`diagnostic_touched`）。
 6. **環格快取策略（第二輪更正）**：舊帳本稱「`Circular` 入快取即可消除

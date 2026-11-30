@@ -1202,3 +1202,68 @@ fn corpus_all_80_files_evaluate_without_panic_and_preserve_roundtrip() {
         "silent mismatch (engine non-Error but differs from Excel cache) must stay <=100, got {silent_mismatch}"
     );
 }
+
+// ── 第五輪修復 1（PM 接手）：重函式深鏈守門考卷 ──
+// 必須顯式大棧執行緒：PM 崩潰曲面實測——debug @2MiB（libtest 預設）IFERROR
+// 型重鏈在約 68 層 SIGABRT（巨型 eval_call 的 debug 棧框 ≈30KB），而
+// release @1MB（wasm 出貨代理）500 真實層全過（≈2KB/層）。本考卷測的是
+// 「總幀預算邏輯誠實」而非 debug 建置的天然棧深，故在 32MB 棧執行緒跑，
+// 任何建置形態下都不炸 suite。
+#[test]
+fn pm_heavy_function_chain_honest_under_big_stack() {
+    fn build_chain(rows: u32) -> Vec<u8> {
+        let mut rows_xml = format!(
+            "<worksheet><sheetData><row r=\"{rows}\"><c r=\"A{rows}\"><v>7</v></c></row>"
+        );
+        for r in (1..rows).rev() {
+            rows_xml.push_str(&format!(
+                "<row r=\"{r}\"><c r=\"A{r}\"><f>IFERROR(A{r2},0)</f></c></row>",
+                r2 = r + 1
+            ));
+        }
+        rows_xml.push_str("</sheetData></worksheet>");
+        rows_xml.into_bytes()
+    }
+    let handle = std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            // (a) 260 列 = 1+2×259 = 519 幀 > MAX_EVAL_FRAMES=512：必須誠實
+            //     DepthLimit（每跳僅 eval_cell＋eval_call 兩個棧框，是幀／
+            //     真實幀比最接近 1:1 的近最壞形態）。
+            let mut ev = one_sheet_eval(&build_chain(260), false);
+            let beyond = ev.evaluate_cell_ref("Sheet1", "A1");
+            // (b) 250 列 = 499 幀 ≤ 512：預算內必須算出正確值，不得誤殺。
+            let mut ev = one_sheet_eval(&build_chain(250), false);
+            let within = ev.evaluate_cell_ref("Sheet1", "A1");
+            (beyond, within)
+        })
+        .expect("大棧執行緒應可建立");
+    let (beyond, within) = handle.join().expect("大棧下預算必須擋住，不得爆棧");
+    assert_eq!(
+        beyond,
+        EvalValue::Error(FormulaError::DepthLimit),
+        "超出總幀預算的重函式鏈必須誠實 DepthLimit，不得爆棧，實得 {beyond:?}"
+    );
+    assert_eq!(
+        within,
+        EvalValue::Number(7.0),
+        "預算內（499 幀）的重函式鏈必須算出正確值，實得 {within:?}"
+    );
+}
+
+// ── 第五輪修復 4（PM 接手）入庫版：other 分支單格引數累計上限 ──
+// 紅燈實錄 /tmp/x3r5_red4.log：修復前（3aaa3f9 實跑）第三引數靜默越過預算
+// （累計偷推到 400,001 不擋），表面回無關的 #VALUE!（形狀不符）而非誠實診斷。
+#[test]
+fn range_matrix_scalar_args_count_toward_cumulative_limit() {
+    let mut ev = one_sheet_eval(b"<worksheet><sheetData/></worksheet>", false);
+    // 前兩範圍累計恰好 400,000（等於上限、放行），第三引數為單格（other 分支
+    // 計 1）推過上限：必須回不可快取的引擎診斷 ExpansionLimit，不得偷展開後
+    // 讓無關的形狀錯誤冒充結論。
+    let v = ev.evaluate_formula_str("Sheet1", "=SUMPRODUCT(A1:A200000,B1:B200000,C1)");
+    assert_eq!(
+        v,
+        EvalValue::Error(FormulaError::ExpansionLimit),
+        "單格引數累計推過 MAX_TOTAL_EXPANDED_CELLS 必須回 ExpansionLimit"
+    );
+}
