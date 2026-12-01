@@ -22,17 +22,17 @@ if printf '%s\n' "$rt_tree" | tail -n +2 | grep -E "quire-"; then
 fi
 
 cli_tree="$(cargo tree -p quire-cli --depth 1 -e normal)"
-if printf '%s\n' "$cli_tree" | grep -E "quire-(ooxml|xlsx|layout|render-trait|crdt)"; then
+if printf '%s\n' "$cli_tree" | grep -E "quire-(ooxml|xlsx|pptx|layout|render-trait|crdt)"; then
   echo "✗ 分層違規：quire-cli 直接 import 了 engine 以下的 core crate（只能經 quire-engine）"; exit 1
 fi
 
 web_tree="$(cargo tree -p quire-web --depth 1 -e normal)"
-if printf '%s\n' "$web_tree" | grep -E "quire-(ooxml|layout|render-trait|crdt)"; then
+if printf '%s\n' "$web_tree" | grep -E "quire-(ooxml|xlsx|pptx|layout|render-trait|crdt)"; then
   echo "✗ 分層違規：quire-web 直接 import 了 engine 以下的 core crate"; exit 1
 fi
 
 collab_direct="$(cargo tree -p quire-web-collab --depth 1 -e normal)"
-if printf '%s\n' "$collab_direct" | grep -E "quire-(ooxml|xlsx|layout|render-trait|crdt|odf)"; then
+if printf '%s\n' "$collab_direct" | grep -E "quire-(ooxml|xlsx|pptx|layout|render-trait|crdt|odf)"; then
   echo "✗ 分層違規：quire-web-collab 直接 import 了 engine 以下的 core crate（只能經 quire-engine）"; exit 1
 fi
 
@@ -47,14 +47,17 @@ collab_wasm_tree="$(cargo tree -p quire-web-collab --target wasm32-unknown-unkno
 if ! printf '%s\n' "$collab_wasm_tree" | grep -qE "quire-crdt"; then
   echo "✗ 拆包違規：quire-web-collab 沒有依賴 quire-crdt——collab feature 斷線"; exit 1
 fi
+if printf '%s\n' "$collab_wasm_tree" | grep -qE "quire-pptx"; then
+  echo "✗ 拆包違規：quire-web-collab 依賴了 quire-pptx——pptx 不進協作分塊"; exit 1
+fi
 
-# ---- X1 拆包紀律：XLSX 容器面只准經 engine 的 xlsx feature 鏈入 native 殼 ----
-# 主 wasm（quire-web）連「傳遞」依賴都不准出現 quire-xlsx（engine 預設不帶該
-# feature；若有人把 xlsx 加進 default features，這裡直接咬紅）。
+# ---- X1/P0 拆包紀律：XLSX/PPTX 容器面只准經 engine 對應 feature 鏈入 ----
+# 主 wasm（quire-web）連「傳遞」依賴都不准出現 quire-xlsx／quire-pptx（engine 預設不帶該
+# feature；若有人加進 default features，這裡直接咬紅）。
 if printf '%s\n' "$web_wasm_tree" | grep -qE "quire-xlsx"; then
   echo "✗ 拆包違規：quire-web（主 wasm）依賴了 quire-xlsx——xlsx 不進首包"; exit 1
 fi
 if printf '%s\n' "$web_wasm_tree" | grep -qE "quire-pptx"; then
   echo "✗ 拆包違規：quire-web（主 wasm）依賴了 quire-pptx——pptx 不進首包"; exit 1
 fi
-echo "✓ 分層檢查通過（core↛shells；render-trait 零依賴；shells→engine 唯一入口；CRDT 僅在協作分塊；xlsx 不進首包）"
+echo "✓ 分層檢查通過（core↛shells；render-trait 零依賴；shells→engine 唯一入口；CRDT 僅在協作分塊；xlsx/pptx 不進首包）"
