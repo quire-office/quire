@@ -1,0 +1,13 @@
+[package]
+name = "quire-pptx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "PPTX (PresentationML / OPC) lossless container round-trip, part graph, and versioned SlideScene projection"
+
+[dependencies]
+quire-ooxml = { workspace = true }
+quick-xml = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }

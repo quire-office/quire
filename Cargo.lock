@@ -160,6 +160,7 @@ dependencies = [
  "quire-crdt",
  "quire-layout",
  "quire-ooxml",
+ "quire-pptx",
  "quire-render-trait",
  "quire-xlsx",
  "serde",
@@ -198,6 +199,17 @@ dependencies = [
  "flate2",
  "quick-xml",
  "quire-render-trait",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "quire-pptx"
+version = "0.1.0"
+dependencies = [
+ "quick-xml",
+ "quire-ooxml",
  "serde",
  "serde_json",
  "thiserror",

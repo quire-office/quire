@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "core/ooxml",
     "core/xlsx",
+    "core/pptx",
     "core/odf",
     "core/layout",
     "core/render-trait",
@@ -24,6 +25,7 @@ license = "Apache-2.0"
 quire-odf = { path = "core/odf" }
 quire-ooxml = { path = "core/ooxml" }
 quire-xlsx = { path = "core/xlsx" }
+quire-pptx = { path = "core/pptx" }
 quire-layout = { path = "core/layout" }
 quire-render-trait = { path = "core/render-trait" }
 quire-crdt = { path = "core/crdt" }
@@ -64,4 +66,7 @@ overflow-checks = true
 overflow-checks = true
 
 [profile.release.package.quire-engine]
+overflow-checks = true
+
+[profile.release.package.quire-pptx]
 overflow-checks = true

@@ -175,6 +175,12 @@ pub struct ZipBundle {
     pub eocd64_raw: Vec<u8>,
     /// ZIP64 EOCD locator 原始位元組（若存在）。
     pub eocd64_locator_raw: Vec<u8>,
+    /// Central directory 尾端到 EOCD（或 ZIP64 EOCD）之間的原始 gap 位元組。
+    #[serde(default)]
+    pub cd_tail_gap_raw: Vec<u8>,
+    /// ZIP64 EOCD 尾端到 ZIP64 locator 之間的原始 gap 位元組。
+    #[serde(default)]
+    pub z64_gap_raw: Vec<u8>,
     /// archive comment（EOCD 尾部，原始位元組）。
     pub archive_comment_raw: Vec<u8>,
 }
@@ -256,8 +262,11 @@ impl ZipBundle {
         let archive_comment_raw = bytes[eocd_base_end..eocd_end].to_vec();
         let eocd_raw = bytes[eocd_at..eocd_end].to_vec();
 
-        let off_total = eocd_at
+        let off_disk_total = eocd_at
             .checked_add(8)
+            .ok_or(ZipError::Corrupt("EOCD 截斷"))?;
+        let off_total = eocd_at
+            .checked_add(10)
             .ok_or(ZipError::Corrupt("EOCD 截斷"))?;
         let off_cd_size = eocd_at
             .checked_add(12)
@@ -265,17 +274,27 @@ impl ZipBundle {
         let off_cd_off = eocd_at
             .checked_add(16)
             .ok_or(ZipError::Corrupt("EOCD 截斷"))?;
+        let disk_total16 = rd_u16(bytes, off_disk_total).ok_or(ZipError::Corrupt("EOCD 截斷"))?;
         let total16 = rd_u16(bytes, off_total).ok_or(ZipError::Corrupt("EOCD 截斷"))?;
         let cd_size16 = rd_u32(bytes, off_cd_size).ok_or(ZipError::Corrupt("EOCD 截斷"))?;
         let cd_off16 = rd_u32(bytes, off_cd_off).ok_or(ZipError::Corrupt("EOCD 截斷"))?;
-        let (mut total, mut cd_size, mut cd_off) =
-            (total16 as u64, cd_size16 as u64, cd_off16 as u64);
+        let (mut disk_total, mut total, mut cd_size, mut cd_off) = (
+            disk_total16 as u64,
+            total16 as u64,
+            cd_size16 as u64,
+            cd_off16 as u64,
+        );
 
         // ZIP64：任一欄位是 marker 就去讀 zip64 EOCD。
         let mut eocd64_raw = Vec::new();
         let mut eocd64_locator_raw = Vec::new();
         let mut z64_offset: Option<usize> = None;
-        if total16 == u16::MAX || cd_size16 == ZIP64_MARKER || cd_off16 == ZIP64_MARKER {
+        let mut z64_gap_raw = Vec::new();
+        if disk_total16 == u16::MAX
+            || total16 == u16::MAX
+            || cd_size16 == ZIP64_MARKER
+            || cd_off16 == ZIP64_MARKER
+        {
             let loc_at = eocd_at
                 .checked_sub(EOCD64_LOCATOR_LEN)
                 .ok_or(ZipError::Corrupt("zip64 locator 位置為負"))?;
@@ -309,6 +328,9 @@ impl ZipBundle {
             if z64_end > loc_at {
                 return Err(ZipError::Corrupt("zip64 EOCD 與 locator 重疊或越界"));
             }
+            let off_z64_disk_total = z64_at
+                .checked_add(24)
+                .ok_or(ZipError::Corrupt("zip64 EOCD 溢位"))?;
             let off_z64_total = z64_at
                 .checked_add(32)
                 .ok_or(ZipError::Corrupt("zip64 EOCD 溢位"))?;
@@ -318,6 +340,8 @@ impl ZipBundle {
             let off_z64_cd_off = z64_at
                 .checked_add(48)
                 .ok_or(ZipError::Corrupt("zip64 EOCD 溢位"))?;
+            disk_total =
+                rd_u64(bytes, off_z64_disk_total).ok_or(ZipError::Corrupt("zip64 EOCD 截斷"))?;
             total = rd_u64(bytes, off_z64_total).ok_or(ZipError::Corrupt("zip64 EOCD 截斷"))?;
             cd_size = rd_u64(bytes, off_z64_cd_size).ok_or(ZipError::Corrupt("zip64 EOCD 截斷"))?;
             cd_off = rd_u64(bytes, off_z64_cd_off).ok_or(ZipError::Corrupt("zip64 EOCD 截斷"))?;
@@ -329,6 +353,7 @@ impl ZipBundle {
             }
             z64_offset = Some(z64_at);
             eocd64_raw = bytes[z64_at..z64_end].to_vec();
+            z64_gap_raw = bytes[z64_end..loc_at].to_vec();
             eocd64_locator_raw = bytes[loc_at..loc_end].to_vec();
         }
 
@@ -345,17 +370,18 @@ impl ZipBundle {
         if z64_offset.is_some_and(|z64_at| z64_at < cd_end) {
             return Err(ZipError::Corrupt("central directory 與 zip64 EOCD 重疊"));
         }
+        let cd_tail_end = z64_offset.unwrap_or(eocd_at);
+        let cd_tail_gap_raw = bytes[cd_end..cd_tail_end].to_vec();
         let central_block = &bytes[cd_start..cd_end];
 
-        let total_usize = usize::try_from(total)
-            .map_err(|_| ZipError::Corrupt("central directory 項目數量溢位"))?;
         let mut entries = Vec::new();
         let mut pos = 0usize;
-        for _ in 0..total_usize {
+        while pos < central_block.len() {
             entries.push(parse_central_entry(central_block, &mut pos)?);
         }
-        if pos != central_block.len() {
-            return Err(ZipError::Corrupt("central directory 有多餘尾端位元組"));
+        let parsed_count = entries.len() as u64;
+        if parsed_count != total && parsed_count != disk_total {
+            return Err(ZipError::Corrupt("central directory 項目數與 EOCD 不符"));
         }
 
         // 依 central 記錄回填每個 entry 的 local header／壓縮資料／gap。
@@ -424,6 +450,8 @@ impl ZipBundle {
             eocd_raw,
             eocd64_raw,
             eocd64_locator_raw,
+            cd_tail_gap_raw,
+            z64_gap_raw,
             archive_comment_raw,
         };
         bundle.mark_frozen();
@@ -447,8 +475,19 @@ impl ZipBundle {
         self.entries.iter().filter(|e| !e.is_dir())
     }
 
+    /// 依名稱查詢 entry：**後見者勝**（與 `decode_parts`／PowerPoint／unzip 一致，避免撞名讀到舊版）。
     pub fn entry(&self, name: &str) -> Option<&ZipEntry> {
-        self.entries.iter().find(|e| e.key() == name)
+        self.entries.iter().rev().find(|e| e.key() == name)
+    }
+
+    /// 依名稱查詢 entry（後見者勝）：精確比對優先，未命中則以 ASCII 大小寫不敏感回退（ECMA-376 OPC 路徑慣例）。
+    pub fn entry_ci(&self, name: &str) -> Option<&ZipEntry> {
+        self.entry(name).or_else(|| {
+            self.entries
+                .iter()
+                .rev()
+                .find(|e| e.key().eq_ignore_ascii_case(name))
+        })
     }
 
     pub fn part_names(&self) -> Vec<String> {
@@ -622,10 +661,12 @@ impl ZipBundle {
         Ok(out)
     }
 
-    /// 未觸碰存檔時輸出＝原始尾端位元組（覆寫同值→逐字節相同）；
-    /// 有增刪/改寫時只重寫 count/cd_size/cd_off 這幾個欄位。
+    /// 未觸碰存檔時輸出＝原始尾端位元組（保留 CD↔EOCD gap 與原 entries_on_disk/total 兩欄原值）；
+    /// 有增刪/改寫時只重寫受影響的 count/cd_size/cd_off 欄位。
     fn tail_records(&self, cd_size: u64, cd_off: u64, count: u64) -> Result<Vec<u8>, ZipError> {
         let mut out = Vec::new();
+        out.extend_from_slice(&self.cd_tail_gap_raw);
+        let count_changed = count != self.entries.len() as u64;
         if self.eocd64_raw.is_empty() {
             let mut eocd = self.eocd_raw.clone();
             if eocd.len() < EOCD_LEN {
@@ -636,8 +677,10 @@ impl ZipBundle {
                     "存檔結果超出 32 位元組欄位但原 archive 無 zip64（Phase 0 corpus 不應發生）",
                 ));
             }
-            eocd[8..10].copy_from_slice(&(count as u16).to_le_bytes());
-            eocd[10..12].copy_from_slice(&(count as u16).to_le_bytes());
+            if count_changed {
+                eocd[8..10].copy_from_slice(&(count as u16).to_le_bytes());
+                eocd[10..12].copy_from_slice(&(count as u16).to_le_bytes());
+            }
             eocd[12..16].copy_from_slice(&(cd_size as u32).to_le_bytes());
             eocd[16..20].copy_from_slice(&(cd_off as u32).to_le_bytes());
             out.extend_from_slice(&eocd);
@@ -649,13 +692,16 @@ impl ZipBundle {
             return Err(ZipError::Corrupt("zip64 記錄過短"));
         }
         // zip64 EOCD：records(24/32)、cd size(40)、cd offset(48)。
-        z64[24..32].copy_from_slice(&count.to_le_bytes());
-        z64[32..40].copy_from_slice(&count.to_le_bytes());
+        if count_changed {
+            z64[24..32].copy_from_slice(&count.to_le_bytes());
+            z64[32..40].copy_from_slice(&count.to_le_bytes());
+        }
         z64[40..48].copy_from_slice(&cd_size.to_le_bytes());
         z64[48..56].copy_from_slice(&cd_off.to_le_bytes());
-        // zip64 EOCD 的實體位置（緊接 central 之後）＝locator 要指的地方。
+        // zip64 EOCD 的實體位置（位於 central + cd_tail_gap 之後）＝locator 要指的地方。
         let z64_at = cd_off
             .checked_add(cd_size)
+            .and_then(|v| v.checked_add(self.cd_tail_gap_raw.len() as u64))
             .ok_or(ZipError::Corrupt("zip64 EOCD 位移溢位"))?;
         // locator：zip64 EOCD 起始位移(8..16)。
         loc[8..16].copy_from_slice(&z64_at.to_le_bytes());
@@ -665,11 +711,20 @@ impl ZipBundle {
         }
         // zip64 archive 的標準 EOCD 欄位通常是 marker：保留原始「形式」
         // （原欄位是 marker 就繼續寫 marker，否則寫實際值）→ 未觸碰時 byte-identical。
-        let cnt = if rd_u16(&eocd, 8) == Some(u16::MAX) || count > u16::MAX as u64 {
-            u16::MAX
-        } else {
-            count as u16
-        };
+        if count_changed {
+            let cnt = if rd_u16(&eocd, 8) == Some(u16::MAX) || count > u16::MAX as u64 {
+                u16::MAX
+            } else {
+                count as u16
+            };
+            eocd[8..10].copy_from_slice(&cnt.to_le_bytes());
+            let cnt_tot = if rd_u16(&eocd, 10) == Some(u16::MAX) || count > u16::MAX as u64 {
+                u16::MAX
+            } else {
+                count as u16
+            };
+            eocd[10..12].copy_from_slice(&cnt_tot.to_le_bytes());
+        }
         let cds = if rd_u32(&eocd, 12) == Some(ZIP64_MARKER) || cd_size > u32::MAX as u64 {
             ZIP64_MARKER
         } else {
@@ -680,11 +735,10 @@ impl ZipBundle {
         } else {
             cd_off as u32
         };
-        eocd[8..10].copy_from_slice(&cnt.to_le_bytes());
-        eocd[10..12].copy_from_slice(&cnt.to_le_bytes());
         eocd[12..16].copy_from_slice(&cds.to_le_bytes());
         eocd[16..20].copy_from_slice(&cdo.to_le_bytes());
         out.extend_from_slice(&z64);
+        out.extend_from_slice(&self.z64_gap_raw);
         out.extend_from_slice(&loc);
         out.extend_from_slice(&eocd);
         Ok(out)
@@ -1792,6 +1846,49 @@ mod tests {
             bundle.serialize(&ch, &ex).unwrap(),
             src,
             "zip64 未觸碰必須位元組級相同"
+        );
+    }
+
+    /// M7(a)+(b)+(c)：CD↔EOCD gap 保留、EOCD entries_on_disk≠total 保留、重複 entry 後見者勝且無損。
+    #[test]
+    fn preserves_cd_eocd_gap_mismatched_counts_and_duplicate_last_wins() {
+        let mut b = Builder::new(b"");
+        b.entry(b"a.xml", METHOD_STORE, b"OLD", b"", b"", b"", b"", 0, 0);
+        b.entry(b"a.xml", METHOD_STORE, b"NEW", b"", b"", b"", b"", 0, 0);
+        let cd_off = b.buf.len() as u64;
+        for c in &b.centrals {
+            b.buf.extend_from_slice(c);
+        }
+        let cd_size = b.buf.len() as u64 - cd_off;
+        // CD 尾與 EOCD 之間插入非規範 gap
+        b.buf.extend_from_slice(b"GAP_BETWEEN_CD_AND_EOCD");
+        push_u32(&mut b.buf, SIG_EOCD);
+        push_u16(&mut b.buf, 0);
+        push_u16(&mut b.buf, 0);
+        // entries_on_disk (0) ≠ total_entries (2)
+        push_u16(&mut b.buf, 0);
+        push_u16(&mut b.buf, 2);
+        push_u32(&mut b.buf, cd_size as u32);
+        push_u32(&mut b.buf, cd_off as u32);
+        push_u16(&mut b.buf, 0);
+        let src = b.buf;
+
+        let bundle = ZipBundle::open(&src).expect("含 CD gap 與兩欄計數不等的 ZIP 必須可開啟");
+        assert_eq!(
+            bundle.entry("a.xml").unwrap().decoded().unwrap(),
+            b"NEW",
+            "重複 entry 必須後見者勝，與 decode_parts 一致"
+        );
+        assert_eq!(
+            bundle.entry_ci("A.XML").unwrap().decoded().unwrap(),
+            b"NEW",
+            "entry_ci 大小寫不敏感回退亦採後見者勝"
+        );
+        let (ch, ex) = empty_changes();
+        assert_eq!(
+            bundle.serialize(&ch, &ex).unwrap(),
+            src,
+            "CD↔EOCD gap 與 EOCD 原計數欄在未觸碰存檔下必須逐位元組相同"
         );
     }
 }
