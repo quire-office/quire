@@ -38,7 +38,10 @@ pub use drawing::{
 };
 pub use emf_dib::{emf_dib_png, emf_embedded_dib, emf_embedded_dib_checked, EmfDib, EmfReject};
 pub use png_duotone::duotone_png_bytes;
-pub use rels::{read_rels, resolve_relationship, Relationship};
+pub use rels::{
+    normalize_part_path_from, read_rel_entries_from, read_rels, read_rels_from,
+    resolve_relationship, RelEntry, Relationship,
+};
 pub use sectpr::{
     read_even_and_odd_headers, read_sections_endnote_pr, read_sections_header_footer,
     read_sections_note_pr, read_sections_pair, read_sections_per_paragraph,

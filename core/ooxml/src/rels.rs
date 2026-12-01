@@ -22,9 +22,17 @@ pub struct Relationship {
     pub target_part: Option<String>,
 }
 
-/// 解析一份 `.rels` XML 明文為 rId → 正規化 part 路徑的查表。
-/// 重複 Id 後者勝（畸形容錯）；XML 錯誤＝盡力回報已讀條目。
-pub fn read_rels(xml: &[u8]) -> Vec<Relationship> {
+/// 含 `Type` 的通用 OPC `Relationship` 條目（供 PPTX／XLSX／DOCX 跨目錄解析使用）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelEntry {
+    pub id: String,
+    pub rel_type: Option<String>,
+    pub target_part: Option<String>,
+    pub external: bool,
+}
+
+/// 依指定來源目錄 `base_dir`（例如 `""`、`"word"`、`"ppt"`、`"ppt/slides"`）解析 `.rels`。
+pub fn read_rel_entries_from(xml: &[u8], base_dir: &str) -> Vec<RelEntry> {
     let text = String::from_utf8_lossy(xml);
     let mut re = quick_xml::Reader::from_str(&text);
     let mut out = Vec::new();
@@ -37,8 +45,9 @@ pub fn read_rels(xml: &[u8]) -> Vec<Relationship> {
                 }
                 let id = match attr(&e, b"Id") {
                     Some(v) => v,
-                    None => continue, // 無 Id＝畸形條目，跳過
+                    None => continue,
                 };
+                let rel_type = attr(&e, b"Type");
                 let external = matches!(
                     attr(&e, b"TargetMode").as_deref(),
                     Some(m) if m.eq_ignore_ascii_case("external")
@@ -46,14 +55,36 @@ pub fn read_rels(xml: &[u8]) -> Vec<Relationship> {
                 let target_part = if external {
                     None
                 } else {
-                    attr(&e, b"Target").map(|t| normalize_part_path(&t))
+                    attr(&e, b"Target").map(|t| normalize_part_path_from(base_dir, &t))
                 };
-                out.push(Relationship { id, target_part });
+                out.push(RelEntry {
+                    id,
+                    rel_type,
+                    target_part,
+                    external,
+                });
             }
             _ => {}
         }
     }
     out
+}
+
+/// 依指定來源目錄 `base_dir` 解析 `.rels` 為 rId → 正規化 part 路徑列表。
+pub fn read_rels_from(xml: &[u8], base_dir: &str) -> Vec<Relationship> {
+    read_rel_entries_from(xml, base_dir)
+        .into_iter()
+        .map(|e| Relationship {
+            id: e.id,
+            target_part: e.target_part,
+        })
+        .collect()
+}
+
+/// 解析一份 `.rels` XML 明文為 rId → 正規化 part 路徑的查表（預設基準為 `word/`）。
+/// 重複 Id 後者勝（畸形容錯）；XML 錯誤＝盡力回報已讀條目。
+pub fn read_rels(xml: &[u8]) -> Vec<Relationship> {
+    read_rels_from(xml, "word")
 }
 
 /// 由 `word/_rels/document.xml.rels` 的查表把 rId 換算成 part 路徑。
@@ -66,14 +97,23 @@ pub fn resolve_relationship(rels: &[Relationship], rid: &str) -> Option<String> 
         .and_then(|r| r.target_part.clone())
 }
 
-/// OPC Target → zip part 路徑正規化：
-/// - 絕對目標（`/…`）：相對包装根；
-/// - 相對目標：以 `word/` 為基準拼接，`..` 折回上一層、`.` 與空段丟棄；
-/// - `%XX` URI 解碼（還原 %20 等萬一檔名內有空格）。
-fn normalize_part_path(target: &str) -> String {
+/// 通用 OPC Target → zip part 路徑正規化。
+///
+/// - 絕對目標（`/…`）：相對包裝根；
+/// - 相對目標：以 `base_dir` 為基準拼接，`..` 折回上一層、`.` 與空段丟棄；
+/// - `%XX` URI 解碼。
+pub fn normalize_part_path_from(base_dir: &str, target: &str) -> String {
     let decoded = percent_decode(target);
     let absolute = decoded.starts_with('/');
-    let mut segs: Vec<&str> = if absolute { Vec::new() } else { vec!["word"] };
+    let mut segs: Vec<&str> = if absolute {
+        Vec::new()
+    } else {
+        base_dir
+            .trim_matches('/')
+            .split('/')
+            .filter(|s| !s.is_empty() && *s != ".")
+            .collect()
+    };
     for seg in decoded.trim_start_matches('/').split('/') {
         match seg {
             "" | "." => {}
@@ -84,6 +124,11 @@ fn normalize_part_path(target: &str) -> String {
         }
     }
     segs.join("/")
+}
+
+#[cfg(test)]
+fn normalize_part_path(target: &str) -> String {
+    normalize_part_path_from("word", target)
 }
 
 /// 最小 `%XX` 解碼（只處理 ASCII hex；非法序列原樣保留，不 panic）。

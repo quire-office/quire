@@ -7,7 +7,7 @@ cd "$(dirname "$0")/.."
 # ODF-D1 起把 quire-odf 納入清單：本卡為 quire-odf 新增了對 quire-render-trait 的
 # 依賴（顯示列表契約定義處），必須有閘門守它的依賴方向（render-trait 零 core 依賴，
 # 屬合法向下邊；萬一日後有人從 odf 伸手拿 ooxml 內容模型或 shell，這裡咬紅）。
-CORES="quire-ooxml quire-xlsx quire-layout quire-render-trait quire-crdt quire-engine quire-odf"
+CORES="quire-ooxml quire-xlsx quire-pptx quire-layout quire-render-trait quire-crdt quire-engine quire-odf"
 for c in $CORES; do
   tree_out="$(cargo tree -p "$c" --depth 1 -e normal)"
   if printf '%s\n' "$tree_out" | grep -E "quire-(web|cli)"; then
@@ -53,5 +53,8 @@ fi
 # feature；若有人把 xlsx 加進 default features，這裡直接咬紅）。
 if printf '%s\n' "$web_wasm_tree" | grep -qE "quire-xlsx"; then
   echo "✗ 拆包違規：quire-web（主 wasm）依賴了 quire-xlsx——xlsx 不進首包"; exit 1
+fi
+if printf '%s\n' "$web_wasm_tree" | grep -qE "quire-pptx"; then
+  echo "✗ 拆包違規：quire-web（主 wasm）依賴了 quire-pptx——pptx 不進首包"; exit 1
 fi
 echo "✓ 分層檢查通過（core↛shells；render-trait 零依賴；shells→engine 唯一入口；CRDT 僅在協作分塊；xlsx 不進首包）"
