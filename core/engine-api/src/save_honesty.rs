@@ -43,6 +43,7 @@ pub fn engine_error_kind(err: &crate::EngineError) -> &'static str {
         crate::EngineError::Ooxml(_) => "ooxml",
         crate::EngineError::Diff(_) => "diff",
         crate::EngineError::Xlsx(_) => "xlsx",
+        crate::EngineError::Pptx(_) => "pptx",
     }
 }
 

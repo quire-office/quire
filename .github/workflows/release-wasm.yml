@@ -58,6 +58,8 @@ jobs:
           cargo build -q --release -p quire-web --target wasm32-unknown-unknown
           npm run build:wasm
           npm run build:collab
+          npm run build:pptx
+          npm run build:xlsx
           npm run build:demo
 
       - name: 體積閘門（首包 gzip ≤ 3MB，CI 拆包契約）
@@ -75,7 +77,11 @@ jobs:
             pkg/quire_web_bg.wasm \
             pkg/quire_web.js \
             ../web-collab/pkg/quire_web_collab_bg.wasm \
-            ../web-collab/pkg/quire_web_collab.js > /tmp/sha256.txt
+            ../web-collab/pkg/quire_web_collab.js \
+            ../web-pptx/pkg/quire_web_pptx_bg.wasm \
+            ../web-pptx/pkg/quire_web_pptx.js \
+            ../web-xlsx/pkg/quire_web_xlsx_bg.wasm \
+            ../web-xlsx/pkg/quire_web_xlsx.js > /tmp/sha256.txt
           cat /tmp/sha256.txt
 
       - name: 建/更新 release 並掛資產
@@ -89,3 +95,7 @@ jobs:
             shells/web/pkg/quire_web.js
             shells/web-collab/pkg/quire_web_collab_bg.wasm
             shells/web-collab/pkg/quire_web_collab.js
+            shells/web-pptx/pkg/quire_web_pptx_bg.wasm
+            shells/web-pptx/pkg/quire_web_pptx.js
+            shells/web-xlsx/pkg/quire_web_xlsx_bg.wasm
+            shells/web-xlsx/pkg/quire_web_xlsx.js

@@ -244,6 +244,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "quire-web-pptx"
+version = "0.1.0"
+dependencies = [
+ "console_error_panic_hook",
+ "quire-engine",
+ "wasm-bindgen",
+]
+
+[[package]]
+name = "quire-web-xlsx"
+version = "0.1.0"
+dependencies = [
+ "console_error_panic_hook",
+ "quire-engine",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "quire-xlsx"
 version = "0.1.0"
 dependencies = [

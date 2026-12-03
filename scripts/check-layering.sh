@@ -60,4 +60,29 @@ fi
 if printf '%s\n' "$web_wasm_tree" | grep -qE "quire-pptx"; then
   echo "✗ 拆包違規：quire-web（主 wasm）依賴了 quire-pptx——pptx 不進首包"; exit 1
 fi
-echo "✓ 分層檢查通過（core↛shells；render-trait 零依賴；shells→engine 唯一入口；CRDT 僅在協作分塊；xlsx/pptx 不進首包）"
+# ---- PPTX / XLSX 延遲分塊雙向隔離鐵律 ----
+pptx_direct="$(cargo tree -p quire-web-pptx --depth 1 -e normal)"
+if printf '%s\n' "$pptx_direct" | grep -E "quire-(ooxml|xlsx|pptx|layout|render-trait|crdt|odf)"; then
+  echo "✗ 分層違規：quire-web-pptx 直接 import 了 engine 以下的 core crate（只能經 quire-engine）"; exit 1
+fi
+pptx_wasm_tree="$(cargo tree -p quire-web-pptx --target wasm32-unknown-unknown -e normal)"
+if ! printf '%s\n' "$pptx_wasm_tree" | grep -qE "quire-pptx"; then
+  echo "✗ 拆包違規：quire-web-pptx 沒有依賴 quire-pptx——pptx feature 斷線"; exit 1
+fi
+if printf '%s\n' "$pptx_wasm_tree" | grep -qE "quire-(xlsx|crdt)"; then
+  echo "✗ 拆包違規：quire-web-pptx 混入了 quire-xlsx 或 quire-crdt"; exit 1
+fi
+
+xlsx_direct="$(cargo tree -p quire-web-xlsx --depth 1 -e normal)"
+if printf '%s\n' "$xlsx_direct" | grep -E "quire-(ooxml|xlsx|pptx|layout|render-trait|crdt|odf)"; then
+  echo "✗ 分層違規：quire-web-xlsx 直接 import 了 engine 以下的 core crate（只能經 quire-engine）"; exit 1
+fi
+xlsx_wasm_tree="$(cargo tree -p quire-web-xlsx --target wasm32-unknown-unknown -e normal)"
+if ! printf '%s\n' "$xlsx_wasm_tree" | grep -qE "quire-xlsx"; then
+  echo "✗ 拆包違規：quire-web-xlsx 沒有依賴 quire-xlsx——xlsx feature 斷線"; exit 1
+fi
+if printf '%s\n' "$xlsx_wasm_tree" | grep -qE "quire-(pptx|crdt)"; then
+  echo "✗ 拆包違規：quire-web-xlsx 混入了 quire-pptx 或 quire-crdt"; exit 1
+fi
+
+echo "✓ 分層檢查通過（core↛shells；render-trait 零依賴；shells→engine 唯一入口；CRDT/PPTX/XLSX 各自獨立分塊不進首包）"

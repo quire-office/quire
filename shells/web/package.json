@@ -5,6 +5,8 @@
   "scripts": {
     "build:wasm": "wasm-pack build --target web --out-dir pkg --release",
     "build:collab": "wasm-pack build ../web-collab --out-dir ../web-collab/pkg --target web --release",
+    "build:pptx": "wasm-pack build ../web-pptx --out-dir ../web-pptx/pkg --target web --release",
+    "build:xlsx": "wasm-pack build ../web-xlsx --out-dir ../web-xlsx/pkg --target web --release",
     "build:demo": "vite build demo --config demo/vite.config.mjs",
     "size": "node ../../scripts/check-wasm-size.mjs",
     "test:odt": "node tests/odf_d2_node_smoke.mjs",

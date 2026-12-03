@@ -89,6 +89,10 @@ pub enum EngineError {
     /// 不需要 import quire-xlsx 也能處理錯誤（分層鐵律）。
     #[error("XLSX 容器失敗: {0}")]
     Xlsx(String),
+    /// PPTX 容器面（feature = pptx）：不透明字串出口——shells 因此
+    /// 不需要 import quire-pptx 也能處理錯誤（分層鐵律）。
+    #[error("PPTX 容器失敗: {0}")]
+    Pptx(String),
 }
 
 /// 自訂紙張規格（pt，PG-PAPER-1）。
@@ -4085,6 +4089,93 @@ pub fn xlsx_roundtrip_diff(
 impl From<quire_xlsx::XlsxError> for EngineError {
     fn from(e: quire_xlsx::XlsxError) -> Self {
         EngineError::Xlsx(e.to_string())
+    }
+}
+
+// ---------------- PPTX 容器與場景面（feature = pptx）----------------
+//
+// 拆包鐵律：本區塊只在 `pptx` feature 下編譯。主 wasm（shells/web）不帶此
+// feature，PPTX 程式碼物理上不在首包裡；只有 shells/web-pptx（延遲載入分塊）
+// 與 CLI 工具經 `quire-engine/pptx` 鏈入。
+
+#[cfg(feature = "pptx")]
+pub struct PptxDoc {
+    pkg: quire_pptx::PresentationPackage,
+}
+
+#[cfg(feature = "pptx")]
+impl PptxDoc {
+    /// 由 `.pptx` 位元組開啟無損簡報封裝（含 `[Content_Types]`／根標籤／DoS 上限守門）。
+    pub fn from_pptx_bytes(bytes: &[u8]) -> Result<Self, EngineError> {
+        let pkg = quire_pptx::PresentationPackage::from_bytes(bytes)?;
+        Ok(Self { pkg })
+    }
+
+    /// 無損寫回 `.pptx` 位元組（未觸碰 entry 逐位元組原樣保留）。
+    pub fn save_pptx(&self) -> Result<Vec<u8>, EngineError> {
+        Ok(self.pkg.save_bytes()?)
+    }
+
+    /// 驗證未觸碰狀態下寫回是否與原始輸入逐位元組一致。
+    pub fn is_byte_identical(&self) -> Result<bool, EngineError> {
+        Ok(self.pkg.is_byte_identical()?)
+    }
+
+    pub fn slide_count(&self) -> usize {
+        self.pkg.slide_count()
+    }
+
+    pub fn slide_size_pt(&self) -> (f32, f32) {
+        self.pkg.slide_size_pt()
+    }
+
+    /// 簡報封裝中繼資訊 JSON（供分塊外殼快速取得尺寸、頁數、媒體路徑與診斷）。
+    pub fn info_json(&self) -> String {
+        let (w, h) = self.pkg.slide_size_pt();
+        serde_json::json!({
+            "presentationPath": self.pkg.presentation_path(),
+            "slideCount": self.pkg.slide_count(),
+            "widthPt": w,
+            "heightPt": h,
+            "mediaParts": self.pkg.media_parts(),
+            "diagnostics": self.pkg.diagnostics(),
+        })
+        .to_string()
+    }
+
+    /// 讀取第 `index` 張投影片（0-based）並輸出版本化 `SlideScene v1` JSON。
+    pub fn slide_scene_json(&self, index: usize) -> Result<String, EngineError> {
+        Ok(self.pkg.slide_scene_json(index)?)
+    }
+
+    /// 一次投影所有投影片為 `SlideScene v1` JSON 陣列（供外殼單次跨過 wasm 邊界）。
+    pub fn all_scenes_json(&self) -> Result<String, EngineError> {
+        let mut scenes = Vec::with_capacity(self.pkg.slide_count());
+        for i in 0..self.pkg.slide_count() {
+            scenes.push(self.pkg.slide_scene(i)?);
+        }
+        serde_json::to_string(&scenes).map_err(|e| EngineError::Pptx(e.to_string()))
+    }
+
+    /// 讀取簡報內嵌媒體位元組（僅允許 `ppt/media/` 路徑，防越界讀取非媒體 part）。
+    pub fn read_media(&self, part_path: &str) -> Result<Vec<u8>, EngineError> {
+        let norm = part_path.trim().trim_start_matches('/');
+        if !norm
+            .get(..10)
+            .is_some_and(|p| p.eq_ignore_ascii_case("ppt/media/"))
+        {
+            return Err(EngineError::Pptx(format!(
+                "僅允許讀取 ppt/media/ 媒體資源，收到：{part_path}"
+            )));
+        }
+        Ok(self.pkg.read_part(norm)?)
+    }
+}
+
+#[cfg(feature = "pptx")]
+impl From<quire_pptx::PptxError> for EngineError {
+    fn from(e: quire_pptx::PptxError) -> Self {
+        EngineError::Pptx(e.to_string())
     }
 }
 

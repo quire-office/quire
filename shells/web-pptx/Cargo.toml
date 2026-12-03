@@ -1,0 +1,15 @@
+[package]
+name = "quire-web-pptx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "wasm PPTX 延遲分塊：只暴露 WasmPptxDoc 綁定，由 Slides 頁面按需動態載入"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# 唯一帶 pptx feature 的瀏覽器分塊——PPTX 解析與場景投影只進本產物，不進主 wasm。
+quire-engine = { workspace = true, features = ["pptx"] }
+wasm-bindgen = { workspace = true }
+console_error_panic_hook = { workspace = true }
